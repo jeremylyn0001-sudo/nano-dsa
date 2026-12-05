@@ -317,18 +317,17 @@ def suite_cuda(ckpt_dir: str, L: int = 16384):
     print(f"  Absorb Q (W_uk)  : BF16 bmm = {tq_bf:6.2f} us -> FP8 CUDA = {tq_fp:6.2f} us  [{tq_bf/tq_fp:.2f}x]")
     print(f"  Absorb O (W_uv)  : BF16 bmm = {to_bf:6.2f} us -> FP8 CUDA = {to_fp:6.2f} us  [{to_bf/to_fp:.2f}x]")
 
-    print("\n=== [CUDA-4] CUDA vec16 FP8 GEMV vs Triton FP8 GEMV vs cuBLAS BF16 (B=1, CUDA Graph) ===")
-    print(f"{'Layer':12s} | {'BF16(us)':>9s} | {'TritonFP8':>10s} | {'CUDA FP8':>10s} | {'EffBW':>10s} | {'vs BF16':>8s}")
+    print("\n=== [CUDA-4] CUDA vec16 FP8 GEMV vs cuBLAS BF16 (B=1, CUDA Graph) ===")
+    print(f"{'Layer':12s} | {'BF16(us)':>9s} | {'CUDA FP8':>10s} | {'EffBW':>10s} | {'vs BF16':>8s}")
     for name, n, k in [("qkv_a_proj", 2112, 7168), ("q_b_proj", 24576, 1536), ("o_proj", 7168, 16384), ("ffn_gate", 18432, 7168), ("ffn_down", 7168, 18432)]:
         x1 = torch.randn(1, k, device=dev, dtype=torch.bfloat16) * 0.1
         wf = (torch.randn(n, k, device=dev) * 0.5).to(torch.float8_e4m3fn)
         ws = torch.rand((n + 127) // 128, (k + 127) // 128, device=dev, dtype=torch.float32) * 0.05 + 0.01
         wb = dequant_fp8_block(wf, ws, dtype=torch.bfloat16)
         t_bf = time_graph_ms(lambda: F.linear(x1, wb)) * 1e3
-        t_tr = time_graph_ms(lambda: fp8_block_linear(x1, wf, ws, use_cuda_gemv=False)) * 1e3
-        t_cu = time_graph_ms(lambda: fp8_block_linear(x1, wf, ws, use_cuda_gemv=True)) * 1e3
+        t_cu = time_graph_ms(lambda: fp8_block_linear(x1, wf, ws)) * 1e3
         bw = (n * k / 1e9) / (t_cu * 1e-6)
-        print(f"{name:12s} | {t_bf:9.2f} | {t_tr:8.2f}us | {t_cu:8.2f}us | {bw:7.1f}GB/s | {t_bf/t_cu:7.2f}x")
+        print(f"{name:12s} | {t_bf:9.2f} | {t_cu:8.2f}us | {bw:7.1f}GB/s | {t_bf/t_cu:7.2f}x")
 
     # End-to-end S10 on real DeepSeek-V3.2 3L (all weights FP8 + all 6 CUDA C++ ops)
     eng = _load_v32(ckpt_dir, num_blocks=1100, keep_fp8=True)

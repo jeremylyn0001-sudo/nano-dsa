@@ -185,31 +185,28 @@ __global__ void fused_rmsnorm_vec8_kernel(const T* __restrict__ x, const T* __re
 }
 
 // ---------------------------------------------------------------------------
-// 3. fused_rope: Single-kernel RoPE (supports interleaved=true MLA & false Indexer)
+// 3. fused_rope: Zero-copy strided RoPE (interleaved=true MLA & false Indexer)
 // ---------------------------------------------------------------------------
 template <typename T, typename CT, bool INTERLEAVED>
 __global__ void fused_rope_kernel(
     const T* __restrict__ x, const CT* __restrict__ cos_tab, const CT* __restrict__ sin_tab,
     const int64_t* __restrict__ positions, T* __restrict__ y,
-    int H, int D, int total_pairs
+    int H, int D, int64_t sx_t, int64_t sx_h, int total_pairs
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_pairs) return;
-    const int half = D >> 1;
-    const int pair = idx % half;
-    const int th = idx / half;
-    const int t = th / H;
+    const int half = D >> 1, pair = idx % half, th = idx / half, t = th / H, h = th % H;
     const int64_t pos = positions[t];
     const float c = to_float<CT>(cos_tab[pos * half + pair]);
     const float s = to_float<CT>(sin_tab[pos * half + pair]);
 
-    const size_t base = static_cast<size_t>(th) * D;
-    const size_t i1 = INTERLEAVED ? (base + (pair << 1)) : (base + pair);
-    const size_t i2 = INTERLEAVED ? (i1 + 1) : (base + half + pair);
-    const float x1 = to_float<T>(x[i1]);
-    const float x2 = to_float<T>(x[i2]);
-    y[i1] = from_float<T>(x1 * c - x2 * s);
-    y[i2] = from_float<T>(x1 * s + x2 * c);
+    const size_t ib = static_cast<size_t>(t) * sx_t + static_cast<size_t>(h) * sx_h;
+    const size_t ob = static_cast<size_t>(th) * D;
+    const size_t o1 = INTERLEAVED ? (pair << 1) : pair;
+    const size_t o2 = INTERLEAVED ? (o1 + 1) : (half + pair);
+    const float x1 = to_float<T>(x[ib + o1]), x2 = to_float<T>(x[ib + o2]);
+    y[ob + o1] = from_float<T>(x1 * c - x2 * s);
+    y[ob + o2] = from_float<T>(x1 * s + x2 * c);
 }
 
 // ---------------------------------------------------------------------------
@@ -271,27 +268,29 @@ __global__ void fp8_absorb_q_kernel(
     const T* __restrict__ q_nope, const uint8_t* __restrict__ kv_b_fp8, const float* __restrict__ kv_b_scale,
     T* __restrict__ q_abs, int H
 ) {
-    // Grid: (H, B), Block: 256 threads (each thread handles columns c0=tid and c1=tid+256 of D_c=512)
+    // Grid: (H, B), Block: 128 threads -> each thread loads 1 coalesced uint32 (4 consecutive FP8 cols) per d!
     const int h = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     __shared__ float s_q[128];
     __shared__ float s_sc[4];
-    const T* q_ptr = q_nope + (static_cast<size_t>(b) * H + h) * 128;
-    if (tid < 128) s_q[tid] = to_float<T>(q_ptr[tid]);
+    s_q[tid] = to_float<T>(q_nope[(static_cast<size_t>(b) * H + h) * 128 + tid]);
     if (tid < 4) s_sc[tid] = kv_b_scale[(2 * h) * 4 + tid];
     __syncthreads();
 
-    const uint8_t* w_base = kv_b_fp8 + static_cast<size_t>(h * 256) * 512;
-    float acc0 = 0.0f, acc1 = 0.0f;
+    const uint32_t* w4 = reinterpret_cast<const uint32_t*>(kv_b_fp8 + static_cast<size_t>(h * 256) * 512);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     #pragma unroll 4
     for (int d = 0; d < 128; ++d) {
         const float qv = s_q[d];
-        const uint8_t* row = w_base + d * 512;
-        acc0 += qv * cvt_fp8_to_float(row[tid]);
-        acc1 += qv * cvt_fp8_to_float(row[tid + 256]);
+        const uint32_t pack = w4[d * 128 + tid];
+        float f0, f1, f2, f3;
+        cvt_fp8x2_to_float2(static_cast<uint16_t>(pack & 0xFFFFu), f0, f1);
+        cvt_fp8x2_to_float2(static_cast<uint16_t>(pack >> 16), f2, f3);
+        a0 += qv * f0; a1 += qv * f1; a2 += qv * f2; a3 += qv * f3;
     }
-    T* out_ptr = q_abs + (static_cast<size_t>(b) * H + h) * 512;
-    out_ptr[tid] = from_float<T>(acc0 * s_sc[tid >> 7]);
-    out_ptr[tid + 256] = from_float<T>(acc1 * s_sc[(tid + 256) >> 7]);
+    const float sc = s_sc[tid >> 5];
+    T* out_ptr = q_abs + (static_cast<size_t>(b) * H + h) * 512 + (tid << 2);
+    out_ptr[0] = from_float<T>(a0 * sc); out_ptr[1] = from_float<T>(a1 * sc);
+    out_ptr[2] = from_float<T>(a2 * sc); out_ptr[3] = from_float<T>(a3 * sc);
 }
 
 template <typename T>
@@ -370,21 +369,22 @@ torch::Tensor fused_rmsnorm_cuda(torch::Tensor x, torch::Tensor weight, double e
 }
 
 torch::Tensor fused_rope_cuda(torch::Tensor x, torch::Tensor cos_tab, torch::Tensor sin_tab, torch::Tensor positions, bool interleaved) {
-    TORCH_CHECK(x.is_cuda() && (x.dim() == 2 || x.dim() == 3));
-    auto x_c = x.contiguous(), pos_c = positions.contiguous();
-    auto y = torch::empty_like(x_c);
-    const int T = static_cast<int>(x_c.size(0));
-    const int H = (x_c.dim() == 3) ? static_cast<int>(x_c.size(1)) : 1;
-    const int D = static_cast<int>(x_c.size(-1));
+    TORCH_CHECK(x.is_cuda() && (x.dim() == 2 || x.dim() == 3) && x.stride(-1) == 1);
+    auto pos_c = positions.contiguous();
+    auto y = torch::empty(x.sizes(), x.options());
+    const int T = static_cast<int>(x.size(0));
+    const int H = (x.dim() == 3) ? static_cast<int>(x.size(1)) : 1;
+    const int D = static_cast<int>(x.size(-1));
+    const int64_t sx_t = x.stride(0), sx_h = (x.dim() == 3) ? x.stride(1) : 0;
     const int total_pairs = T * H * (D >> 1);
     const int blocks = (total_pairs + 255) >> 8;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (total_pairs > 0) {
         const bool f32_tab = (cos_tab.dtype() == torch::kFloat32);
         #define LAUNCH_ROPE(T_, CT_) \
-            if (interleaved) fused_rope_kernel<T_, CT_, true><<<blocks, 256, 0, stream>>>(reinterpret_cast<const T_*>(x_c.data_ptr()), reinterpret_cast<const CT_*>(cos_tab.data_ptr()), reinterpret_cast<const CT_*>(sin_tab.data_ptr()), pos_c.data_ptr<int64_t>(), reinterpret_cast<T_*>(y.data_ptr()), H, D, total_pairs); \
-            else fused_rope_kernel<T_, CT_, false><<<blocks, 256, 0, stream>>>(reinterpret_cast<const T_*>(x_c.data_ptr()), reinterpret_cast<const CT_*>(cos_tab.data_ptr()), reinterpret_cast<const CT_*>(sin_tab.data_ptr()), pos_c.data_ptr<int64_t>(), reinterpret_cast<T_*>(y.data_ptr()), H, D, total_pairs)
-        if (x_c.dtype() == torch::kBFloat16) {
+            if (interleaved) fused_rope_kernel<T_, CT_, true><<<blocks, 256, 0, stream>>>(reinterpret_cast<const T_*>(x.data_ptr()), reinterpret_cast<const CT_*>(cos_tab.data_ptr()), reinterpret_cast<const CT_*>(sin_tab.data_ptr()), pos_c.data_ptr<int64_t>(), reinterpret_cast<T_*>(y.data_ptr()), H, D, sx_t, sx_h, total_pairs); \
+            else fused_rope_kernel<T_, CT_, false><<<blocks, 256, 0, stream>>>(reinterpret_cast<const T_*>(x.data_ptr()), reinterpret_cast<const CT_*>(cos_tab.data_ptr()), reinterpret_cast<const CT_*>(sin_tab.data_ptr()), pos_c.data_ptr<int64_t>(), reinterpret_cast<T_*>(y.data_ptr()), H, D, sx_t, sx_h, total_pairs)
+        if (x.dtype() == torch::kBFloat16) {
             if (f32_tab) { LAUNCH_ROPE(__nv_bfloat16, float); } else { LAUNCH_ROPE(__nv_bfloat16, __nv_bfloat16); }
         } else {
             if (f32_tab) { LAUNCH_ROPE(__half, float); } else { LAUNCH_ROPE(__half, __half); }
@@ -416,9 +416,9 @@ torch::Tensor fp8_absorb_q_cuda(torch::Tensor q_nope, torch::Tensor kv_b_fp8, to
     dim3 grid(H, B);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (q_c.dtype() == torch::kBFloat16)
-        fp8_absorb_q_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(q_c.data_ptr()), reinterpret_cast<const uint8_t*>(kv_b_fp8.data_ptr()), kv_b_scale.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), H);
+        fp8_absorb_q_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(q_c.data_ptr()), reinterpret_cast<const uint8_t*>(kv_b_fp8.data_ptr()), kv_b_scale.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), H);
     else
-        fp8_absorb_q_kernel<__half><<<grid, 256, 0, stream>>>(reinterpret_cast<const __half*>(q_c.data_ptr()), reinterpret_cast<const uint8_t*>(kv_b_fp8.data_ptr()), kv_b_scale.data_ptr<float>(), reinterpret_cast<__half*>(out.data_ptr()), H);
+        fp8_absorb_q_kernel<__half><<<grid, 128, 0, stream>>>(reinterpret_cast<const __half*>(q_c.data_ptr()), reinterpret_cast<const uint8_t*>(kv_b_fp8.data_ptr()), kv_b_scale.data_ptr<float>(), reinterpret_cast<__half*>(out.data_ptr()), H);
     return out;
 }
 

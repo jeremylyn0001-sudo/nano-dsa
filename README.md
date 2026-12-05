@@ -11,9 +11,9 @@
 - **极致显存压缩**：三流分页潜缓存（`kv_latent` + `k_rope` + `index_k`）在 DeepSeek-V3.2（128 heads）上将主 KV 从 `81,920 B` 压至 **`1,152 B/token/layer`（-98.6%，71.1×）**；在 `B=8, L=16K` 时，PyTorch 原生展开 KV（>36 GB）在 48 GB 4090 D 上直接 OOM，而 `nano-dsa` 仅占 **0.45 GB** 稳跑 **11,237 tok/s/层**。
 - **手写 Triton 算子全面超越 PyTorch 2.8 原生与 `torch.compile`**：
   - 稀疏分页动态 Split-K Flash-Decoding 算子（`K=2048`）：相比 `torch.compile(mode="reduce-overhead")` 提速 **3.02× ~ 15.06×**，相比 PyTorch SDPA Full 提速 **16.4× ~ 234×**；`nsys` 实测单核中位仅 **`21.4 μs`**，冷 L2 Flush 有效带宽达 **`671 GB/s`**（实测 Copy 上限的 71.7%）。
-  - 原生 `128×128` 分块 **FP8 权重即时反量化重算（CUDA C++ `vec16` GEMV + Triton GEMM）**：在真实 V3.2 大权重矩阵上直接跑出 **`964.9 GB/s`**（达 4090 D 理论峰值 `1,008 GB/s` 的 **95.7%**！），较 cuBLAS BF16 提速 **2.13× ~ 3.33×**（Eager 达 **6.18×**），较 CUTLASS BF16（`B=8`）提速 **1.80×**。
-- **端到端冲顶硬件物理光速（80.8% SOL）**：真实 V3.2 3 层 DSA 从展开基线 `10.18 ms/层` 压到 **`0.265 ms/层`（3,778.3 tok/s/层，38.4× 提速，相对 PyTorch HF+SDPA 8.24×，相对 `torch.compile(RO)` 7.87×，已达硬件绝对光速下限 `0.214 ms/层` 的 80.8%）**；完整 3 层 Block（DSA + Dense FFN）压到 **`3.935 ms`（扣掉 `lm_head` 后每完整 671B 尺寸层仅 `0.618 ms`）**，对数损失偏差 **`|Δ log-loss| = 0.000043`**、**`KL = 0.000005`**。
-- **Profiling 驱动 6 大 CUDA C++ 极速算子**：单文件扩展 [dsa_ops.cu](nano_dsa/kernels/csrc/dsa_ops.cu) 集中实现 8-bit Radix `fast_topk`（**3.44×**）、单趟寄存器驻留 `fused_rmsnorm`（**5.82×**）、单核 `fused_rope`（**3.43×**）、128-bit `uint4` 向量化 `fp8_gemv`（**964.9 GB/s**）及原生 FP8 `kv_b_proj` 矩阵吸收 `fp8_absorb_q/o`（**3.02×**）。
+  - 原生 `128×128` 分块 **FP8 权重即时反量化重算（CUDA C++ `vec16` GEMV + Triton GEMM）**：在真实 V3.2 大权重矩阵上直接跑出 **`965.4 GB/s`**（达 4090 D 理论峰值 `1,008 GB/s` 的 **95.8%**！），较 cuBLAS BF16 提速 **2.11× ~ 3.35×**（Eager 达 **6.18×**），较 CUTLASS BF16（`B=8`）提速 **1.80×**。
+- **端到端冲顶硬件物理光速（82.9% SOL）**：真实 V3.2 3 层 DSA 从展开基线 `10.18 ms/层` 压到 **`0.258 ms/层`（3,875.4 tok/s/层，39.5× 提速，相对 PyTorch HF+SDPA 8.46×，相对 `torch.compile(RO)` 8.09×，已达硬件绝对光速下限 `0.214 ms/层` 的 82.9%）**；完整 3 层 Block（DSA + Dense FFN）压到 **`3.928 ms`（扣掉 `lm_head` 后每完整 671B 尺寸层仅 `0.616 ms`）**，对数损失偏差 **`|Δ log-loss| = 0.000043`**、**`KL = 0.000005`**。
+- **Profiling 驱动 6 大 CUDA C++ 极速算子**：单文件扩展 [dsa_ops.cu](nano_dsa/kernels/csrc/dsa_ops.cu) 集中实现 8-bit Radix `fast_topk`（**4.02×**）、单趟寄存器驻留 `fused_rmsnorm`（**5.94×**）、零拷贝 strided `fused_rope`（**3.43×**）、128-bit `uint4` 向量化 `fp8_gemv`（**965.4 GB/s**）及原生 FP8 `kv_b_proj` 矩阵吸收 `fp8_absorb_q/o`（**3.10×**）；`nsys` 剖析显示全图 **97.3%** 的 GPU 时间全部落在自研 CUDA/Triton 核内。
 
 ---
 
@@ -86,7 +86,7 @@ Input Tokens
 | **S7** | + 分桶 CUDA Graph（BF16 最优版） | 0.519 ms | 1,928.2 | 19.61× | 0.00001 | 0.00000 |
 | **S8** | + 原生 128×128 分块 FP8 权重重算（Triton W8A16） | 0.385 ms | 2,597.6 | 26.44× | 0.00004 | 0.00000 |
 | **S9** | + CUDA C++ `fast_topk` + `fused_rmsnorm` | 0.350 ms | 2,855.3 | 29.09× | 0.00003 | 0.00000 |
-| **S10** | **+ CUDA `vec16` FP8 GEMV + `fused_rope` + FP8 `kv_b` 吸收** | **0.265 ms** | **3,778.3** | **38.42×** | **0.00004** | **0.00001** |
+| **S10** | **+ CUDA `vec16` FP8 GEMV + 零拷贝 `fused_rope` + FP8 `kv_b` 吸收** | **0.258 ms** | **3,875.4** | **39.46×** | **0.00004** | **0.00001** |
 
 ### 2. 对比 PyTorch 2.8 原生强基线（`B=1, L=16384`）
 
@@ -94,12 +94,12 @@ Input Tokens
 | :--- | ---: | ---: | ---: | ---: |
 | 单算子 Decode（`H=16, 64K`） | 0.8368 ms | 0.2002 ms | **0.0133 ms** | **15.06×** vs compile / **62.95×** vs SDPA |
 | 单算子 Decode（`H=128, 64K`） | 6.5745 ms | 0.2123 ms | **0.0281 ms** | **7.56×** vs compile / **234.17×** vs SDPA |
-| `fast_topk`（`1×16K, K=2048`） | 77.89 μs | — | **22.63 μs (CUDA)** | **3.44×** |
-| `fused_rmsnorm`（`64×7168`） | 24.90 μs | — | **4.28 μs (CUDA)** | **5.82×** |
+| `fast_topk`（`1×16K, K=2048`） | 76.47 μs | — | **19.05 μs (CUDA)** | **4.02×** |
+| `fused_rmsnorm`（`64×7168`） | 24.92 μs | — | **4.20 μs (CUDA)** | **5.94×** |
 | `fused_rope`（`1×128×64`） | 14.13 μs | — | **4.12 μs (CUDA)** | **3.43×** |
-| `fp8_absorb_o`（`W_uv` 矩阵吸收） | 13.15 μs (cuBLAS) | — | **4.36 μs (CUDA FP8)** | **3.02×** |
-| 真实 V3.2 `ffn_gate` GEMV | 294.5 μs (cuBLAS) | — | **136.9 μs (964.9 GB/s)** | **2.15×**（**95.7% 理论峰值**） |
-| 真实 V3.2 3 层 DSA（`16K`） | 2.183 ms/L | 2.086 ms/L | **0.265 ms/L (S10)** | **7.87×** vs compile / **8.24×** vs SDPA |
+| `fp8_absorb_o`（`W_uv` 矩阵吸收） | 13.27 μs (cuBLAS) | — | **4.28 μs (CUDA FP8)** | **3.10×** |
+| 真实 V3.2 `ffn_gate` GEMV | 294.5 μs (cuBLAS) | — | **136.9 μs (965.4 GB/s)** | **2.15×**（**95.8% 理论峰值**） |
+| 真实 V3.2 3 层 DSA（`16K`） | 2.183 ms/L | 2.086 ms/L | **0.258 ms/L (S10)** | **8.09×** vs compile / **8.46×** vs SDPA |
 
 ---
 
