@@ -81,14 +81,14 @@ class BlockManager:
             prev_hash = h
         return table, cached
 
-    def append_slot(self, block_table: list[int], token_ids: list[int]) -> int:
+    def append_slot(self, block_table: list[int], token_ids: list[int], cache_hash: bool = True) -> int:
         """Ensure space for the newly appended token and return its physical slot id."""
         n = len(token_ids)
         if (n - 1) % self.block_size == 0:
             blk = self._alloc_one()
             block_table.append(blk.block_id)
         last_bid = block_table[-1]
-        if n % self.block_size == 0:
+        if cache_hash and n % self.block_size == 0:
             chunk = tuple(token_ids[-self.block_size :])
             prev_hash = self.blocks[block_table[-2]].prefix_hash if len(block_table) > 1 else -1
             h = self._hash_block(chunk, prev_hash)
@@ -96,6 +96,17 @@ class BlockManager:
             blk.prefix_hash, blk.token_ids = h, chunk
             self.hash_to_id[h] = last_bid
         return last_bid * self.block_size + (n - 1) % self.block_size
+
+    def trim_seq(self, block_table: list[int], num_tokens: int) -> None:
+        """Release trailing blocks beyond `num_tokens` (used after speculative rollback)."""
+        need = max(1, (num_tokens + self.block_size - 1) // self.block_size)
+        while len(block_table) > need:
+            bid = block_table.pop()
+            blk = self.blocks[bid]
+            blk.ref_count -= 1
+            if blk.ref_count == 0:
+                self.used_ids.remove(bid)
+                self.free_ids.append(bid)
 
     def free_seq(self, block_table: list[int]) -> None:
         for bid in reversed(block_table):
@@ -121,6 +132,7 @@ class ThreeStreamKVCache:
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float16,
         allocate_all_index_k: bool = False,
+        kv_dtype: torch.dtype | str = "auto",
     ):
         self.cfg = cfg
         self.num_blocks = num_blocks
@@ -129,16 +141,20 @@ class ThreeStreamKVCache:
             {i: i for i in range(cfg.num_layers)} if allocate_all_index_k else cfg.indexer_layer_map()
         )
         n_idx = len(self.indexer_map)
+        self.is_fp8 = kv_dtype in ("fp8", torch.float8_e4m3fn)
+        lat_dtype = torch.float8_e4m3fn if self.is_fp8 else dtype
 
         self.kv_latent = torch.zeros(
-            (cfg.num_layers, num_blocks, block_size, cfg.kv_lora_rank), device=device, dtype=dtype
+            (cfg.num_layers, num_blocks, block_size, cfg.kv_lora_rank), device=device, dtype=lat_dtype
         )
         self.k_rope = torch.zeros(
             (cfg.num_layers, num_blocks, block_size, cfg.qk_rope_head_dim), device=device, dtype=dtype
         )
         self.index_k = torch.zeros(
-            (n_idx, num_blocks, block_size, cfg.index_head_dim), device=device, dtype=dtype
+            (n_idx, num_blocks, block_size, cfg.index_head_dim), device=device, dtype=lat_dtype
         )
+        self.kv_scale = torch.ones((cfg.num_layers, num_blocks, block_size), device=device, dtype=torch.float32) if self.is_fp8 else None
+        self.idx_scale = torch.ones((n_idx, num_blocks, block_size), device=device, dtype=torch.float32) if self.is_fp8 else None
 
     def layer_views(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         idx_slot = self.indexer_map.get(layer_idx)
@@ -148,5 +164,14 @@ class ThreeStreamKVCache:
             self.index_k[idx_slot] if idx_slot is not None else None,
         )
 
+    def layer_scales(self, layer_idx: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not self.is_fp8:
+            return None, None
+        idx_slot = self.indexer_map.get(layer_idx)
+        return self.kv_scale[layer_idx], (self.idx_scale[idx_slot] if idx_slot is not None else None)
+
     def memory_bytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in (self.kv_latent, self.k_rope, self.index_k))
+        ts = [self.kv_latent, self.k_rope, self.index_k]
+        if self.is_fp8:
+            ts.extend([self.kv_scale, self.idx_scale])
+        return sum(t.numel() * t.element_size() for t in ts)

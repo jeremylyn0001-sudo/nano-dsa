@@ -90,4 +90,6 @@ class EngineConfig:
     use_cuda_graph: bool = True
     graph_buckets: list[int] = field(default_factory=lambda: [1, 2, 4, 8, 16, 32, 64])
     dtype: str = "float16"
+    kv_dtype: str = "auto"              # "auto" (model dtype) or "fp8" (E4M3 kv_latent & index_k)
+    prefill_chunk_size: int = 512
     allocate_all_index_k: bool = False

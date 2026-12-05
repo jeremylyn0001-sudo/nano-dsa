@@ -13,7 +13,12 @@
   - 稀疏分页动态 Split-K Flash-Decoding 算子（`K=2048`）：相比 `torch.compile(mode="reduce-overhead")` 提速 **3.02× ~ 15.06×**，相比 PyTorch SDPA Full 提速 **16.4× ~ 234×**；`nsys` 实测单核中位仅 **`21.4 μs`**，冷 L2 Flush 有效带宽达 **`671 GB/s`**（实测 Copy 上限的 71.7%）。
   - 原生 `128×128` 分块 **FP8 权重即时反量化重算（CUDA C++ `vec16` GEMV + Triton GEMM）**：在真实 V3.2 大权重矩阵上直接跑出 **`965.4 GB/s`**（达 4090 D 理论峰值 `1,008 GB/s` 的 **95.8%**！），较 cuBLAS BF16 提速 **2.11× ~ 3.35×**（Eager 达 **6.18×**），较 CUTLASS BF16（`B=8`）提速 **1.80×**。
 - **端到端冲顶硬件物理光速（82.9% SOL）**：真实 V3.2 3 层 DSA 从展开基线 `10.18 ms/层` 压到 **`0.258 ms/层`（3,875.4 tok/s/层，39.5× 提速，相对 PyTorch HF+SDPA 8.46×，相对 `torch.compile(RO)` 8.09×，已达硬件绝对光速下限 `0.214 ms/层` 的 82.9%）**；完整 3 层 Block（DSA + Dense FFN）压到 **`3.928 ms`（扣掉 `lm_head` 后每完整 671B 尺寸层仅 `0.616 ms`）**，对数损失偏差 **`|Δ log-loss| = 0.000043`**、**`KL = 0.000005`**。
-- **Profiling 驱动 6 大 CUDA C++ 极速算子**：单文件扩展 [dsa_ops.cu](nano_dsa/kernels/csrc/dsa_ops.cu) 集中实现 8-bit Radix `fast_topk`（**4.02×**）、单趟寄存器驻留 `fused_rmsnorm`（**5.94×**）、零拷贝 strided `fused_rope`（**3.43×**）、128-bit `uint4` 向量化 `fp8_gemv`（**965.4 GB/s**）及原生 FP8 `kv_b_proj` 矩阵吸收 `fp8_absorb_q/o`（**3.10×**）；`nsys` 剖析显示全图 **97.3%** 的 GPU 时间全部落在自研 CUDA/Triton 核内。
+- **Profiling 驱动 8 大 CUDA C++ 极速算子**：单文件扩展 [dsa_ops.cu](nano_dsa/kernels/csrc/dsa_ops.cu) 集中实现 8-bit Radix `fast_topk`（**4.02×**）、`fused_rmsnorm`（**5.94×**）、单趟 `fused_add_rmsnorm`（**2.76×**）、128-bit `fused_swiglu`（**1.73×**）、零拷贝 strided `fused_rope`（**3.43×**）、Multi-Row `M=1..8` `fp8_gemv`（**972.5 GB/s = 96.5% 理论峰值**）及原生 FP8 `kv_b_proj` 矩阵吸收 `fp8_absorb_q/o`（**3.10×**）；`nsys` 剖析显示全图 **97.3%** 的 GPU 时间全部落在自研 CUDA/Triton 核内。
+- **全链路 E2E 优化（Prefill + FP8 KV + 投机解码）**：
+  - **Chunked Paged Flash-DSA Prefill + Prefix-Cache 跳过重算**：彻底消除 $O(L^2)$ 显存，真实 V3.2 3L 在 `L=8192` 下 90% 前缀命中 TTFT 加速 **12.67×**（`1201 ms → 94.8 ms`）；
+  - **FP8 E4M3 KV Cache + `1×128` Per-Row FP8 `lm_head`**：KV 显存再省 **-44.9%**，真实 V3.2 3L 全模型降至 **`3.322 ms`（301.0 tok/s）**，且严格通过精度红线（`|Δ log-loss| = 0.00022`, `KL = 0.00011`）；
+  - **MTP / 投机解码多 Token 验证**（复用 Multi-Row `fp8_gemv` 与 Paged Causal Flash-DSA）：`Q=4` 单步仅 **`3.490 ms`**（峰值 **1,146 tok/s，3.54×**），`Q=8` 达 **1,957 tok/s（6.05×）**，突破单 token 显存带宽物理墙；
+  - **CUDA Graph 内置 GPU 贪心采样 + Pinned Staging**：12L Continuous Batching (`B=4, L=1024`) TPOT 压至 **`16.81 ms`（238.0 tok/s）**。
 
 ---
 
@@ -86,7 +91,8 @@ Input Tokens
 | **S7** | + 分桶 CUDA Graph（BF16 最优版） | 0.519 ms | 1,928.2 | 19.61× | 0.00001 | 0.00000 |
 | **S8** | + 原生 128×128 分块 FP8 权重重算（Triton W8A16） | 0.385 ms | 2,597.6 | 26.44× | 0.00004 | 0.00000 |
 | **S9** | + CUDA C++ `fast_topk` + `fused_rmsnorm` | 0.350 ms | 2,855.3 | 29.09× | 0.00003 | 0.00000 |
-| **S10** | **+ CUDA `vec16` FP8 GEMV + 零拷贝 `fused_rope` + FP8 `kv_b` 吸收** | **0.258 ms** | **3,875.4** | **39.46×** | **0.00004** | **0.00001** |
+| **S10** | + CUDA `vec16` FP8 GEMV + 零拷贝 `fused_rope` + FP8 `kv_b` 吸收 | **0.258 ms** | **3,875.4** | **39.46×** | **0.00004** | **0.00001** |
+| **S11** | **全链路 E2E：`Add+RMSNorm`/`SwiGLU` + FP8 KV (-44.9%) + `1×128` FP8 `lm_head` + MTP `Q=4`** | **3.32 ms (3L)** | **301 → 1,146 (MTP)** | — | **0.00022** | **0.00011** |
 
 ### 2. 对比 PyTorch 2.8 原生强基线（`B=1, L=16384`）
 
@@ -111,18 +117,18 @@ nano-dsa/
 │   ├── config.py              # DeepSeek-V2-Lite / V3.2 配置与 IndexShare 调度 (93 行)
 │   ├── kv_cache.py            # 前缀哈希分页 BlockManager + 三流分页潜缓存池 (152 行)
 │   ├── kernels/
-│   │   ├── csrc/dsa_ops.cu    # CUDA C++ 6 核：fast_topk / fused_rmsnorm / fused_rope / vec16 FP8 GEMV / FP8 absorb
+│   │   ├── csrc/dsa_ops.cu    # CUDA C++ 8 核：fast_topk / rmsnorm / add_rmsnorm / swiglu / rope / multi-row fp8_gemv / absorb
 │   │   ├── cuda_ops.py        # CUDA C++ JIT 加载与自动回退封装
-│   │   ├── dsa_decode.py      # Triton 三流 KV 写入 / 分页 Indexer / Top-K 动态 Split-K (277 行)
-│   │   ├── fp8_linear.py      # Triton 128×128 分块 FP8 W8A16 GEMV/GEMM (139 行)
-│   │   └── grouped_moe.py     # Triton Grouped SwiGLU MoE GEMM (147 行)
-│   ├── model.py               # RMSNorm / RoPE / LightningIndexer / MLA 矩阵吸收 / IndexShare (271 行)
-│   ├── moe_ep.py              # Dense / Padded EP / Packed EP (loop & grouped) (206 行)
-│   ├── weights.py             # DeepSeek-V3.2 按需分片加载器（支持 BF16 与原生 FP8） (90 行)
-│   └── engine.py              # Continuous Batching 调度器 + 分桶 CUDA Graph + NanoDSAEngine (197 行)
-├── tests/test_all.py          # 7 项全覆盖精度与端到端单测
+│   │   ├── dsa_decode.py      # Triton 三流 KV（含 FP8）/ 分页 Prefill & Decode Indexer / Top-K 动态 Split-K
+│   │   ├── fp8_linear.py      # M=1..8 CUDA FP8 GEMV + M>8 Triton 分块 FP8 GEMM（支持 128×128 & 1×128）
+│   │   └── grouped_moe.py     # Triton Grouped SwiGLU MoE GEMM
+│   ├── model.py               # RMSNorm / RoPE / Chunked Flash-DSA Prefill / Matrix Absorption / Fused DenseMLP
+│   ├── moe_ep.py              # Dense / Padded EP / Packed EP (loop & grouped)
+│   ├── weights.py             # DeepSeek-V3.2 分片加载器（支持原生 FP8 & Per-Row FP8 lm_head 量化）
+│   └── engine.py              # Continuous Batching / Prefix-Cache Skip / GPU-Sampling CUDA Graph / MTP Speculative Decode
+├── tests/test_all.py          # 9 项全覆盖精度与端到端单测
 └── benchmarks/
-    ├── bench_v32.py           # 统一单卡基准入口（ablation / fp8 / pytorch / bandwidth / e2e）
+    ├── bench_v32.py           # 统一单卡基准入口（ablation / fp8 / cuda / e2e_opt / pytorch / bandwidth / e2e）
     ├── bench_moe_ep.py        # 单卡 / 双卡 MoE EP 基准（torchrun）
     └── ABLATION_RESULTS.md    # RTX 4090 D 完整消融实验留档
 ```
@@ -144,7 +150,7 @@ pip install -e ".[gpu,dev]" safetensors
 ```bash
 pytest -v tests/test_all.py
 ```
-预期输出：**7 passed**（覆盖 KV 压缩率、前缀复用分页、矩阵吸收等价、Triton Split-K 对齐、MoE EP 等价、FP8 W8A16 对齐、Continuous Batching + CUDA Graph 端到端生成）。
+预期输出：**9 passed**（覆盖 KV 压缩率、前缀复用与跳过重算、矩阵吸收等价、Triton Split-K 对齐、MoE EP 等价、FP8 W8A16/Per-Row 对齐、8 个 CUDA C++ 算子精度、FP8 E4M3 KV Cache 精度与内存、Continuous Batching + GPU 采样 CUDA Graph + MTP 无损投机解码）。
 
 ### 3. 按需下载 1 个真实 `DeepSeek-V3.2` 官方权重分片（仅需 4.9 GB，无需下 685 GB 全量）
 `model-00001-of-000163.safetensors` 单文件即完整包含 `embed_tokens` 与前 3 层真实 V3.2 DSA（`Layer 0~2`）：
@@ -169,8 +175,11 @@ python benchmarks/bench_v32.py --suite ablation --ckpt-dir "$CKPT" --long-ctx 16
 # (2) 原生 FP8 W8A16 权重重算 (905 GB/s) vs cuBLAS BF16 + 真实 3 层 V3.2 对照
 python benchmarks/bench_v32.py --suite fp8 --ckpt-dir "$CKPT" --long-ctx 16384
 
-# (3) CUDA C++ fast_topk & fused_rmsnorm vs PyTorch 原生 + S8 -> S9 整层收益
+# (3) CUDA C++ 算子对照 & S10 Speed-of-Light
 python benchmarks/bench_v32.py --suite cuda --ckpt-dir "$CKPT" --long-ctx 16384
+
+# (4) 全链路 E2E 优化（Multi-Row FP8 GEMV / Add+RMSNorm / SwiGLU / FP8 KV / FP8 lm_head / MTP / Flash-DSA Prefill）
+python benchmarks/bench_v32.py --suite e2e_opt --ckpt-dir "$CKPT" --long-ctx 16384
 
 # (4) 对比 PyTorch 2.8 SDPA & torch.compile(mode="reduce-overhead")
 python benchmarks/bench_v32.py --suite pytorch

@@ -68,7 +68,8 @@ __global__ void fast_topk_kernel(const float* __restrict__ scores, int32_t* __re
     __syncthreads();
 
     const int lane_rep = tid & 7;
-    const int L4 = L >> 2;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+    const int L4 = aligned4 ? (L >> 2) : 0;
     const float4* row4 = reinterpret_cast<const float4*>(row);
 
     #pragma unroll
@@ -185,6 +186,91 @@ __global__ void fused_rmsnorm_vec8_kernel(const T* __restrict__ x, const T* __re
 }
 
 // ---------------------------------------------------------------------------
+// 2b. fused_add_rmsnorm: Single-pass (residual + x) + register-cached vec8 RMSNorm
+// ---------------------------------------------------------------------------
+template <typename T>
+__global__ void fused_add_rmsnorm_vec8_kernel(
+    const T* __restrict__ x, const T* __restrict__ r, const T* __restrict__ w,
+    T* __restrict__ h_out, T* __restrict__ y, int D, float eps
+) {
+    const int row = blockIdx.x, tid = threadIdx.x, D8 = D >> 3;
+    const size_t off = static_cast<size_t>(row) * D;
+    const uint4* x8 = reinterpret_cast<const uint4*>(x + off);
+    const uint4* r8 = reinterpret_cast<const uint4*>(r + off);
+    const uint4* w8 = reinterpret_cast<const uint4*>(w);
+    uint4* h8 = reinterpret_cast<uint4*>(h_out + off);
+    uint4* y8 = reinterpret_cast<uint4*>(y + off);
+
+    uint4 h_reg[2];
+    float sum_sq = 0.0f;
+    int r_cnt = 0;
+    for (int i = tid; i < D8; i += blockDim.x) {
+        uint4 xp = x8[i], rp = r8[i], hp;
+        const T* xv = reinterpret_cast<const T*>(&xp);
+        const T* rv = reinterpret_cast<const T*>(&rp);
+        T* hv = reinterpret_cast<T*>(&hp);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float fv = to_float<T>(xv[j]) + to_float<T>(rv[j]);
+            sum_sq += fv * fv;
+            hv[j] = from_float<T>(fv);
+        }
+        h8[i] = hp;
+        if (r_cnt < 2) h_reg[r_cnt] = hp;
+        ++r_cnt;
+    }
+    sum_sq = warp_reduce_sum(sum_sq);
+    __shared__ float warp_sums[32];
+    const int wid = tid >> 5, lane = tid & 31;
+    if (lane == 0) warp_sums[wid] = sum_sq;
+    __syncthreads();
+
+    __shared__ float s_inv_rms;
+    if (wid == 0) {
+        float total = (lane < (blockDim.x >> 5)) ? warp_sums[lane] : 0.0f;
+        total = warp_reduce_sum(total);
+        if (lane == 0) s_inv_rms = rsqrtf(total / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = s_inv_rms;
+    int idx_r = 0;
+    for (int i = tid; i < D8; i += blockDim.x) {
+        uint4 hp = (idx_r < 2) ? h_reg[idx_r] : h8[i];
+        ++idx_r;
+        uint4 wp = w8[i], yp;
+        const T* hv = reinterpret_cast<const T*>(&hp);
+        const T* wv = reinterpret_cast<const T*>(&wp);
+        T* yv = reinterpret_cast<T*>(&yp);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) yv[j] = from_float<T>(to_float<T>(hv[j]) * inv_rms * to_float<T>(wv[j]));
+        y8[i] = yp;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2c. fused_swiglu: 128-bit vec8 SiLU(gate) * up on concatenated [rows, 2*I]
+// ---------------------------------------------------------------------------
+template <typename T>
+__global__ void fused_swiglu_vec8_kernel(const T* __restrict__ gate_up, T* __restrict__ out, int rows, int I8) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * I8) return;
+    const int row = idx / I8, c = idx - row * I8;
+    const uint4* g8 = reinterpret_cast<const uint4*>(gate_up) + static_cast<size_t>(row) * (I8 << 1);
+    const uint4 gp = g8[c], up = g8[I8 + c];
+    uint4 op;
+    const T* gv = reinterpret_cast<const T*>(&gp);
+    const T* uv = reinterpret_cast<const T*>(&up);
+    T* ov = reinterpret_cast<T*>(&op);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float g = to_float<T>(gv[j]);
+        ov[j] = from_float<T>((g / (1.0f + __expf(-g))) * to_float<T>(uv[j]));
+    }
+    reinterpret_cast<uint4*>(out)[idx] = op;
+}
+
+// ---------------------------------------------------------------------------
 // 3. fused_rope: Zero-copy strided RoPE (interleaved=true MLA & false Indexer)
 // ---------------------------------------------------------------------------
 template <typename T, typename CT, bool INTERLEAVED>
@@ -210,52 +296,58 @@ __global__ void fused_rope_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 4. fp8_gemv_vec16: M==1 128-bit coalesced block-FP8 GEMV (1 warp / row, 4 warps / block)
-//    32 lanes x 16 FP8 = 512 elems / step; lane>>3 maps 1:1 to 128-elem quantization block.
+// 4. fp8_gemv_vec16: M=1..8 128-bit coalesced block-FP8 GEMV (1 warp / row, 4 warps / block)
+//    Reads each 16-FP8 weight pack ONCE into registers and amortizes across BM rows!
 // ---------------------------------------------------------------------------
-template <typename T>
+template <typename T, int BM>
 __global__ void fp8_gemv_vec16_kernel(
     const T* __restrict__ x, const uint8_t* __restrict__ w_fp8, const float* __restrict__ w_scale,
-    T* __restrict__ out, int N, int K, int stride_sn
+    T* __restrict__ out, int N, int K, int stride_sn, bool per_row_scale
 ) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wid;
     if (n >= N) return;
 
-    const int n_blk = n >> 7;
+    const int n_blk = per_row_scale ? n : (n >> 7);
     const uint8_t* w_row = w_fp8 + static_cast<size_t>(n) * K;
     const float* s_row = w_scale + static_cast<size_t>(n_blk) * stride_sn;
 
-    float acc = 0.0f;
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
     for (int k0 = 0; k0 < K; k0 += 512) {
         const int k = k0 + (lane << 4);
         if (k < K) {
             const float s = s_row[k >> 7];
             const uint4 w16 = *reinterpret_cast<const uint4*>(w_row + k);
-            const uint4 x_lo = *reinterpret_cast<const uint4*>(x + k);
-            const uint4 x_hi = *reinterpret_cast<const uint4*>(x + k + 8);
             const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&w16);
-            const T* xlo_v = reinterpret_cast<const T*>(&x_lo);
-            const T* xhi_v = reinterpret_cast<const T*>(&x_hi);
-            float dot = 0.0f;
+            float wf[16];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float f0, f1;
-                cvt_fp8x2_to_float2(w2[j], f0, f1);
-                dot += f0 * to_float<T>(xlo_v[2 * j]) + f1 * to_float<T>(xlo_v[2 * j + 1]);
-            }
+            for (int j = 0; j < 8; ++j) cvt_fp8x2_to_float2(w2[j], wf[2 * j], wf[2 * j + 1]);
+
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float f0, f1;
-                cvt_fp8x2_to_float2(w2[4 + j], f0, f1);
-                dot += f0 * to_float<T>(xhi_v[2 * j]) + f1 * to_float<T>(xhi_v[2 * j + 1]);
+            for (int m = 0; m < BM; ++m) {
+                const T* xm = x + static_cast<size_t>(m) * K + k;
+                const uint4 x_lo = *reinterpret_cast<const uint4*>(xm);
+                const uint4 x_hi = *reinterpret_cast<const uint4*>(xm + 8);
+                const T* xlo_v = reinterpret_cast<const T*>(&x_lo);
+                const T* xhi_v = reinterpret_cast<const T*>(&x_hi);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dot += wf[j] * to_float<T>(xlo_v[j]);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dot += wf[8 + j] * to_float<T>(xhi_v[j]);
+                acc[m] += dot * s;
             }
-            acc += dot * s;
         }
     }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) out[n] = from_float<T>(acc);
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        float tot = warp_reduce_sum(acc[m]);
+        if (lane == 0) out[static_cast<size_t>(m) * N + n] = from_float<T>(tot);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -394,17 +486,64 @@ torch::Tensor fused_rope_cuda(torch::Tensor x, torch::Tensor cos_tab, torch::Ten
     return y;
 }
 
+std::tuple<torch::Tensor, torch::Tensor> fused_add_rmsnorm_cuda(torch::Tensor x, torch::Tensor residual, torch::Tensor weight, double eps) {
+    TORCH_CHECK(x.is_cuda() && residual.is_cuda() && weight.is_cuda() && x.size(-1) % 8 == 0);
+    auto orig = x.sizes();
+    const int D = static_cast<int>(orig.back());
+    auto x2d = x.reshape({-1, D}).contiguous(), r2d = residual.reshape({-1, D}).contiguous(), w = weight.contiguous();
+    auto h_out = torch::empty_like(x2d), y = torch::empty_like(x2d);
+    const int rows = static_cast<int>(x2d.size(0)), threads = (D >= 2048) ? 512 : 256;
+    if (rows > 0) {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+        if (x2d.dtype() == torch::kBFloat16)
+            fused_add_rmsnorm_vec8_kernel<__nv_bfloat16><<<rows, threads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x2d.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(r2d.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()), reinterpret_cast<__nv_bfloat16*>(h_out.data_ptr()), reinterpret_cast<__nv_bfloat16*>(y.data_ptr()), D, static_cast<float>(eps));
+        else
+            fused_add_rmsnorm_vec8_kernel<__half><<<rows, threads, 0, stream>>>(reinterpret_cast<const __half*>(x2d.data_ptr()), reinterpret_cast<const __half*>(r2d.data_ptr()), reinterpret_cast<const __half*>(w.data_ptr()), reinterpret_cast<__half*>(h_out.data_ptr()), reinterpret_cast<__half*>(y.data_ptr()), D, static_cast<float>(eps));
+    }
+    return {y.view(orig), h_out.view(orig)};
+}
+
+torch::Tensor fused_swiglu_cuda(torch::Tensor gate_up) {
+    TORCH_CHECK(gate_up.is_cuda() && gate_up.size(-1) % 16 == 0);
+    auto orig = gate_up.sizes().vec();
+    const int I = static_cast<int>(orig.back()) >> 1;
+    orig.back() = I;
+    auto g2d = gate_up.reshape({-1, I << 1}).contiguous();
+    const int rows = static_cast<int>(g2d.size(0)), I8 = I >> 3;
+    auto out = torch::empty({rows, I}, g2d.options());
+    if (rows > 0 && I8 > 0) {
+        const int blocks = (rows * I8 + 255) >> 8;
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+        if (g2d.dtype() == torch::kBFloat16)
+            fused_swiglu_vec8_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(g2d.data_ptr()), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), rows, I8);
+        else
+            fused_swiglu_vec8_kernel<__half><<<blocks, 256, 0, stream>>>(reinterpret_cast<const __half*>(g2d.data_ptr()), reinterpret_cast<__half*>(out.data_ptr()), rows, I8);
+    }
+    return out.view(orig);
+}
+
 torch::Tensor fp8_gemv_cuda(torch::Tensor x, torch::Tensor w_fp8, torch::Tensor w_scale) {
-    TORCH_CHECK(x.is_cuda() && x.size(0) == 1 && x.size(1) % 16 == 0);
+    const int M = static_cast<int>(x.size(0));
+    TORCH_CHECK(x.is_cuda() && M >= 1 && M <= 8 && x.size(1) % 16 == 0);
     const int N = static_cast<int>(w_fp8.size(0)), K = static_cast<int>(w_fp8.size(1));
     const int stride_sn = static_cast<int>(w_scale.stride(0));
-    auto out = torch::empty({1, N}, x.options());
+    const bool per_row = (static_cast<int>(w_scale.size(0)) == N);
+    auto out = torch::empty({M, N}, x.options());
     const int blocks = (N + 3) >> 2;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    if (x.dtype() == torch::kBFloat16)
-        fp8_gemv_vec16_kernel<__nv_bfloat16><<<blocks, 128, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), reinterpret_cast<const uint8_t*>(w_fp8.data_ptr()), w_scale.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), N, K, stride_sn);
-    else
-        fp8_gemv_vec16_kernel<__half><<<blocks, 128, 0, stream>>>(reinterpret_cast<const __half*>(x.data_ptr()), reinterpret_cast<const uint8_t*>(w_fp8.data_ptr()), w_scale.data_ptr<float>(), reinterpret_cast<__half*>(out.data_ptr()), N, K, stride_sn);
+    #define LAUNCH_GEMV(T_, BM_) \
+        fp8_gemv_vec16_kernel<T_, BM_><<<blocks, 128, 0, stream>>>(reinterpret_cast<const T_*>(x.data_ptr()), reinterpret_cast<const uint8_t*>(w_fp8.data_ptr()), w_scale.data_ptr<float>(), reinterpret_cast<T_*>(out.data_ptr()), N, K, stride_sn, per_row)
+    #define DISPATCH_BM(T_) \
+        switch (M) { \
+            case 1: LAUNCH_GEMV(T_, 1); break; case 2: LAUNCH_GEMV(T_, 2); break; \
+            case 3: LAUNCH_GEMV(T_, 3); break; case 4: LAUNCH_GEMV(T_, 4); break; \
+            case 5: LAUNCH_GEMV(T_, 5); break; case 6: LAUNCH_GEMV(T_, 6); break; \
+            case 7: LAUNCH_GEMV(T_, 7); break; default: LAUNCH_GEMV(T_, 8); break; \
+        }
+    if (x.dtype() == torch::kBFloat16) { DISPATCH_BM(__nv_bfloat16); }
+    else { DISPATCH_BM(__half); }
+    #undef DISPATCH_BM
+    #undef LAUNCH_GEMV
     return out;
 }
 
@@ -439,8 +578,10 @@ torch::Tensor fp8_absorb_o_cuda(torch::Tensor o_lat, torch::Tensor kv_b_fp8, tor
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fast_topk", &fast_topk_cuda, "8-bit 4-pass Radix-Histogram exact Top-K (CUDA)");
     m.def("fused_rmsnorm", &fused_rmsnorm_cuda, "128-bit vectorized fused RMSNorm (CUDA)");
+    m.def("fused_add_rmsnorm", &fused_add_rmsnorm_cuda, "Single-pass fused Residual-Add + RMSNorm (CUDA)");
+    m.def("fused_swiglu", &fused_swiglu_cuda, "128-bit vectorized fused SwiGLU on [*, 2*I] (CUDA)");
     m.def("fused_rope", &fused_rope_cuda, "Single-kernel interleaved/half-split RoPE (CUDA)");
-    m.def("fp8_gemv", &fp8_gemv_cuda, "128-bit coalesced block-FP8 GEMV for M==1 (CUDA)");
+    m.def("fp8_gemv", &fp8_gemv_cuda, "128-bit coalesced multi-row block-FP8 GEMV for M=1..8 (CUDA)");
     m.def("fp8_absorb_q", &fp8_absorb_q_cuda, "Native FP8 kv_b_proj W_uk absorption (CUDA)");
     m.def("fp8_absorb_o", &fp8_absorb_o_cuda, "Native FP8 kv_b_proj W_uv absorption (CUDA)");
 }

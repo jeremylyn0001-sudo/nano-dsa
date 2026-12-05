@@ -45,6 +45,22 @@ def fused_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, use_
     return (y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
 
 
+def fused_add_rmsnorm(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, use_cuda_ext: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = _load_ext() if (use_cuda_ext and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.shape[-1] % 8 == 0) else None
+    if ext is not None:
+        return ext.fused_add_rmsnorm(x, residual, weight, eps)
+    h = x + residual
+    return fused_rmsnorm(h, weight, eps, use_cuda_ext=False), h
+
+
+def fused_swiglu(gate_up: torch.Tensor, use_cuda_ext: bool = True) -> torch.Tensor:
+    ext = _load_ext() if (use_cuda_ext and gate_up.is_cuda and gate_up.dtype in (torch.bfloat16, torch.float16) and gate_up.shape[-1] % 16 == 0) else None
+    if ext is not None:
+        return ext.fused_swiglu(gate_up)
+    g, u = gate_up.chunk(2, dim=-1)
+    return (torch.nn.functional.silu(g.float()) * u.float()).to(gate_up.dtype)
+
+
 def fused_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, positions: torch.Tensor, interleaved: bool = True, use_cuda_ext: bool = True) -> torch.Tensor:
     ext = _load_ext() if (use_cuda_ext and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.ndim in (2, 3)) else None
     if ext is not None:
@@ -61,7 +77,7 @@ def fused_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, positions:
 
 
 def fp8_gemv_cuda_opt(x2d: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor | None:
-    ext = _load_ext() if (x2d.is_cuda and x2d.shape[0] == 1 and x2d.dtype in (torch.bfloat16, torch.float16) and x2d.shape[1] % 16 == 0) else None
+    ext = _load_ext() if (x2d.is_cuda and 1 <= x2d.shape[0] <= 8 and x2d.dtype in (torch.bfloat16, torch.float16) and x2d.shape[1] % 16 == 0) else None
     return ext.fp8_gemv(x2d, w_fp8, w_scale) if ext is not None else None
 
 

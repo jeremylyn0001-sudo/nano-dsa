@@ -1,8 +1,9 @@
-"""Minimal partial-shard loader for real DeepSeek-V3.2 FP8 safetensors weights."""
+"""Minimal partial-shard loader + block-FP8 quantizer for DeepSeek-V3.2 safetensors weights."""
 
 import json
 import os
 import torch
+import torch.nn.functional as F
 
 from .kernels.fp8_linear import FP8BlockLinear
 from .model import DeepSeekDSAModel, DenseMLP
@@ -10,8 +11,30 @@ from .model import DeepSeekDSAModel, DenseMLP
 
 def dequant_fp8_block(w: torch.Tensor, scale: torch.Tensor, block: int = 128, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     n, k = w.shape
-    s = scale.float().repeat_interleave(block, dim=0).repeat_interleave(block, dim=1)[:n, :k]
+    rb = 1 if scale.shape[0] == n else block
+    s = scale.float().repeat_interleave(rb, dim=0).repeat_interleave(block, dim=1)[:n, :k]
     return (w.float() * s).to(dtype)
+
+
+def quantize_fp8_block(w: torch.Tensor, block: int = 128, per_row: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D weight [N, K] into FP8 E4M3 with 128x128 or 1x128 (per-row) block scales."""
+    n, k = w.shape
+    rb = 1 if per_row else block
+    pn, pk = (rb - n % rb) % rb, (block - k % block) % block
+    wp = F.pad(w.float(), (0, pk, 0, pn)) if (pn or pk) else w.float()
+    nb, kb = wp.shape[0] // rb, wp.shape[1] // block
+    blk = wp.view(nb, rb, kb, block)
+    scale = blk.abs().amax(dim=(1, 3)).clamp(min=1e-6) / 448.0
+    q = (blk / scale[:, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(nb * rb, kb * block)[:n, :k]
+    return q.contiguous(), scale.contiguous()
+
+
+def quantize_lm_head_fp8(model: DeepSeekDSAModel) -> None:
+    """Convert `model.lm_head` to 1x128 per-row block-FP8 (`FP8BlockLinear`, -48% VRAM & ~2x decode GEMV)."""
+    if isinstance(model.lm_head, FP8BlockLinear):
+        return
+    q, s = quantize_fp8_block(model.lm_head.weight.detach(), per_row=True)
+    model.lm_head = FP8BlockLinear(q.to(model.lm_head.weight.device), s.to(model.lm_head.weight.device))
 
 
 def load_deepseek_v32_layers(
@@ -20,10 +43,12 @@ def load_deepseek_v32_layers(
     dtype: torch.dtype = torch.bfloat16,
     device: str | torch.device = "cuda",
     keep_fp8: bool = False,
+    fp8_lm_head: bool = False,
 ) -> None:
     """Load real DeepSeek-V3.2 weights for layers 0..num_layers-1 directly into `model`.
 
     Set `keep_fp8=True` to retain native 128x128 FP8 weights (`FP8BlockLinear`) for W8A16 decode.
+    Set `fp8_lm_head=True` to also quantize `lm_head` to 128x128 block-FP8.
     """
     from safetensors import safe_open
 
@@ -54,6 +79,8 @@ def load_deepseek_v32_layers(
         if has_head:
             model.norm.weight.copy_(get("model.norm.weight").to(device))
             model.lm_head.weight.copy_(get("lm_head.weight").to(device))
+        if fp8_lm_head:
+            quantize_lm_head_fp8(model)
 
         for i, lyr in enumerate(model.layers):
             p = f"model.layers.{i}"
@@ -79,6 +106,7 @@ def load_deepseek_v32_layers(
             if isinstance(lyr.moe, DenseMLP):
                 for attr in ("gate_proj", "up_proj", "down_proj"):
                     load_lin(lyr.moe, attr, f"{p}.mlp.{attr}.weight")
+                lyr.moe.prepare_fast_weights()
             else:
                 m = lyr.moe
                 m.gate.weight.copy_(get(f"{p}.mlp.gate.weight").to(device))

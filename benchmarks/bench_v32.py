@@ -16,9 +16,21 @@ import torch.nn.functional as F
 
 from nano_dsa import EngineConfig, ModelConfig, NanoDSAEngine, SamplingParams
 from nano_dsa.engine import BucketedCUDAGraphRunner
-from nano_dsa.kernels import compute_num_kv_splits, dsa_sparse_decode, fast_topk, fp8_absorb_o, fp8_absorb_q, fp8_block_linear, fused_rmsnorm, fused_rope, has_cuda_ops
+from nano_dsa.kernels import (
+    compute_num_kv_splits,
+    dsa_sparse_decode,
+    fast_topk,
+    fp8_absorb_o,
+    fp8_absorb_q,
+    fp8_block_linear,
+    fused_add_rmsnorm,
+    fused_rmsnorm,
+    fused_rope,
+    fused_swiglu,
+    has_cuda_ops,
+)
 from nano_dsa.model import AttnMode, ForwardContext
-from nano_dsa.weights import dequant_fp8_block, load_deepseek_v32_layers
+from nano_dsa.weights import dequant_fp8_block, load_deepseek_v32_layers, quantize_lm_head_fp8
 
 PEAK_BW = 1008.0
 
@@ -54,11 +66,11 @@ def accuracy_check(logits_ref: torch.Tensor, logits_opt: torch.Tensor) -> tuple[
     return dl, kl, "PASS" if (dl < 1e-2 and kl < 1e-2) else "FAIL"
 
 
-def _load_v32(ckpt_dir: str, num_blocks: int, keep_fp8: bool = False) -> NanoDSAEngine:
+def _load_v32(ckpt_dir: str, num_blocks: int, keep_fp8: bool = False, kv_dtype: str = "auto", fp8_lm_head: bool = False) -> NanoDSAEngine:
     mcfg = ModelConfig.deepseek_v32(num_layers=3)
-    ecfg = EngineConfig(block_size=16, num_blocks=num_blocks, max_batch_size=16, use_cuda_graph=False, dtype="bfloat16", allocate_all_index_k=True)
+    ecfg = EngineConfig(block_size=16, num_blocks=num_blocks, max_batch_size=16, use_cuda_graph=False, dtype="bfloat16", kv_dtype=kv_dtype, allocate_all_index_k=True)
     eng = NanoDSAEngine(mcfg, ecfg, device="cuda", attn_mode=AttnMode.ABSORBED_SPLITK)
-    load_deepseek_v32_layers(eng.model, ckpt_dir, dtype=torch.bfloat16, device="cuda", keep_fp8=keep_fp8)
+    load_deepseek_v32_layers(eng.model, ckpt_dir, dtype=torch.bfloat16, device="cuda", keep_fp8=keep_fp8, fp8_lm_head=fp8_lm_head)
     return eng
 
 
@@ -348,9 +360,107 @@ def suite_cuda(ckpt_dir: str, L: int = 16384):
     print(f"  S10 Full 3L (DSA+FFN)  : {ms_full:.3f} ms   ({1/(ms_full*1e-3):.1f} tok/s)")
 
 
+@torch.inference_mode()
+def suite_e2e_opt(ckpt_dir: str, L: int = 16384):
+    """Benchmark Priority 1+2+3 E2E optimizations on real DeepSeek-V3.2 3L weights."""
+    dev = torch.device("cuda")
+    print("\n=== [E2E-1] Multi-Row CUDA fp8_gemv (M=1..8) vs cuBLAS BF16 (ffn_gate_up: 36864x7168, CUDA Graph) ===")
+    print(f"{'M (rows)':>8s} | {'BF16(us)':>9s} | {'CUDA FP8':>10s} | {'Speedup':>8s} | {'EffBW':>10s} | {'tok/s':>9s}")
+    n, k = 36864, 7168
+    wf = (torch.randn(n, k, device=dev) * 0.4).to(torch.float8_e4m3fn)
+    ws = torch.rand(n // 128, k // 128, device=dev, dtype=torch.float32) * 0.05 + 0.01
+    wb = dequant_fp8_block(wf, ws, dtype=torch.bfloat16)
+    for m in (1, 2, 4, 8):
+        xm = torch.randn(m, k, device=dev, dtype=torch.bfloat16) * 0.1
+        tb = time_graph_ms(lambda: F.linear(xm, wb)) * 1e3
+        tf = time_graph_ms(lambda: fp8_block_linear(xm, wf, ws)) * 1e3
+        bw = ((n * k + m * (k + n) * 2) / 1e9) / (tf * 1e-6)
+        print(f"{m:8d} | {tb:9.2f} | {tf:8.2f}us | {tb/tf:7.2f}x | {bw:7.1f}GB/s | {m/(tf*1e-6):9.0f}")
+    del wf, ws, wb
+
+    print("\n=== [E2E-2] Fused Add+RMSNorm & Fused SwiGLU vs PyTorch (B=1, CUDA Graph) ===")
+    x = torch.randn(1, 7168, device=dev, dtype=torch.bfloat16)
+    r = torch.randn(1, 7168, device=dev, dtype=torch.bfloat16)
+    w = torch.randn(7168, device=dev, dtype=torch.bfloat16)
+    t_ar_pt = time_graph_ms(lambda: fused_rmsnorm(x + r, w, 1e-6, use_cuda_ext=False)) * 1e3
+    t_ar_cu = time_graph_ms(lambda: fused_add_rmsnorm(x, r, w, 1e-6, use_cuda_ext=True)) * 1e3
+    gu = torch.randn(1, 36864, device=dev, dtype=torch.bfloat16)
+    t_sw_pt = time_graph_ms(lambda: fused_swiglu(gu, use_cuda_ext=False)) * 1e3
+    t_sw_cu = time_graph_ms(lambda: fused_swiglu(gu, use_cuda_ext=True)) * 1e3
+    print(f"  Add+RMSNorm (1,7168) : PyTorch = {t_ar_pt:6.2f} us -> CUDA = {t_ar_cu:6.2f} us  [{t_ar_pt/t_ar_cu:.2f}x]")
+    print(f"  SwiGLU      (1,18432): PyTorch = {t_sw_pt:6.2f} us -> CUDA = {t_sw_cu:6.2f} us  [{t_sw_pt/t_sw_cu:.2f}x]")
+
+    print(f"\n=== [E2E-3] REAL V3.2 3L Full E2E Progression (B=1, L={L}, CUDA Graph) + Accuracy Check ===")
+    torch.manual_seed(42)
+    L_acc = 512
+    prompt = torch.randint(100, 50000, (L_acc,), device=dev)
+    tok_a = torch.randint(100, 50000, (1,), device=dev)
+    bt_a = torch.arange(L_acc // 16 + 2, dtype=torch.int32, device=dev).unsqueeze(0)
+
+    # Reference BF16 logits
+    eng_ref = _load_v32(ckpt_dir, num_blocks=1100, keep_fp8=False, kv_dtype="auto", fp8_lm_head=False)
+    lm_w, norm_w = eng_ref.model.lm_head.weight.detach().cpu().clone(), eng_ref.model.norm.weight.detach().cpu().clone()
+    eng_ref.model(prompt, ForwardContext(True, torch.arange(L_acc, device=dev), torch.arange(L_acc, dtype=torch.int32, device=dev), bt_a, torch.tensor([L_acc], dtype=torch.int32, device=dev), L_acc, eng_ref.kv_cache, [0, L_acc]))
+    ref_logits = eng_ref.model(tok_a, ForwardContext(False, torch.tensor([L_acc], device=dev), torch.tensor([L_acc], dtype=torch.int32, device=dev), bt_a, torch.tensor([L_acc + 1], dtype=torch.int32, device=dev), L_acc + 1, eng_ref.kv_cache))
+    del eng_ref
+    torch.cuda.empty_cache()
+
+    print(f"{'Config':34s} | {'3L(ms)':>7s} | {'tok/s':>7s} | {'KV(MB)':>7s} | {'|dLogL|':>8s} | {'KL':>8s} | {'Check':>5s}")
+    configs = [
+        ("S11a: FP8 + FusedAddNorm/SwiGLU", "auto", False),
+        ("S11b: + FP8 KV Cache (E4M3)", "fp8", False),
+        ("S11c: + FP8 lm_head (Full FP8)", "fp8", True),
+    ]
+    for label, kv_dt, fp8_head in configs:
+        eng = _load_v32(ckpt_dir, num_blocks=1100, keep_fp8=True, kv_dtype=kv_dt, fp8_lm_head=False)
+        eng.model.lm_head.weight.copy_(lm_w.to(dev))
+        eng.model.norm.weight.copy_(norm_w.to(dev))
+        if fp8_head:
+            quantize_lm_head_fp8(eng.model)
+        eng.model(prompt, ForwardContext(True, torch.arange(L_acc, device=dev), torch.arange(L_acc, dtype=torch.int32, device=dev), bt_a, torch.tensor([L_acc], dtype=torch.int32, device=dev), L_acc, eng.kv_cache, [0, L_acc]))
+        opt_logits = eng.model(tok_a, ForwardContext(False, torch.tensor([L_acc], device=dev), torch.tensor([L_acc], dtype=torch.int32, device=dev), bt_a, torch.tensor([L_acc + 1], dtype=torch.int32, device=dev), L_acc + 1, eng.kv_cache))
+        dl, kl, ok = accuracy_check(ref_logits, opt_logits)
+
+        if kv_dt == "auto":
+            eng.kv_cache.kv_latent.normal_(std=0.02); eng.kv_cache.index_k.normal_(std=0.02)
+        eng.kv_cache.k_rope.normal_(std=0.02)
+        tok, _, bt, pos, slot, slen = _make_decode_inputs(eng, 1, L)
+        ms = time_graph_ms(lambda: eng.model(tok, ForwardContext(False, pos, slot, bt, slen, L, eng.kv_cache)))
+        kv_mb = eng.kv_cache.memory_bytes() / (1024 ** 2)
+        print(f"{label:34s} | {ms:7.3f} | {1/(ms*1e-3):7.1f} | {kv_mb:7.1f} | {dl:8.5f} | {kl:8.5f} | {ok:>5s}")
+
+        if fp8_head:
+            # Measure MTP Multi-Token Verification (Q=1,2,4,8) + Long-Context Flash-DSA Prefill & Prefix-Cache Skip!
+            print(f"\n=== [E2E-4] MTP / Speculative Verification Scaling (REAL V3.2 3L Full FP8, L={L}, CUDA Graph) ===")
+            print(f"{'Q (tokens/step)':>15s} | {'Step(ms)':>9s} | {'Max tok/s':>10s} | {'vs Q=1':>7s}")
+            base_q1 = None
+            for q in (1, 2, 4, 8):
+                q_tok = torch.randint(100, 50000, (q,), device=dev)
+                q_pos = torch.arange(L - q, L, dtype=torch.long, device=dev)
+                q_slot = torch.arange(L - q, L, dtype=torch.int32, device=dev)
+                q_slen = torch.tensor([L], dtype=torch.int32, device=dev)
+                ms_q = time_graph_ms(lambda: eng.model(q_tok, ForwardContext(True, q_pos, q_slot, bt, q_slen, L, eng.kv_cache, [0, q])))
+                base_q1 = base_q1 or ms_q
+                print(f"{q:15d} | {ms_q:9.3f} | {q/(ms_q*1e-3):10.1f} | {(q*base_q1)/ms_q:6.2f}x")
+
+            print("\n=== [E2E-5] Chunked Flash-DSA Prefill + Prefix-Cache Skip TTFT (REAL V3.2 3L Full FP8) ===")
+            for Lp in (2048, 8192):
+                p_tok = torch.randint(100, 50000, (Lp,), device=dev)
+                bt_p = torch.arange(Lp // 16 + 2, dtype=torch.int32, device=dev).unsqueeze(0)
+                pos_full = torch.arange(Lp, device=dev)
+                slot_full = torch.arange(Lp, dtype=torch.int32, device=dev)
+                slen_p = torch.tensor([Lp], dtype=torch.int32, device=dev)
+                t_cold = time_ms(lambda: eng.model(p_tok, ForwardContext(True, pos_full, slot_full, bt_p, slen_p, Lp, eng.kv_cache, [0, Lp])), warmup=2, iters=5)
+                skip = int(Lp * 0.9)
+                t_warm = time_ms(lambda: eng.model(p_tok[skip:], ForwardContext(True, pos_full[skip:], slot_full[skip:], bt_p, slen_p, Lp, eng.kv_cache, [0, Lp - skip])), warmup=2, iters=5)
+                print(f"  Prompt L={Lp:5d} | Cold Flash-DSA Prefill = {t_cold:7.2f} ms | 90% Prefix-Hit = {t_warm:6.2f} ms  [{t_cold/t_warm:.2f}x TTFT speedup]")
+        del eng
+        torch.cuda.empty_cache()
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--suite", default="all", choices=["all", "ablation", "fp8", "cuda", "pytorch", "bandwidth", "e2e"])
+    p.add_argument("--suite", default="all", choices=["all", "ablation", "fp8", "cuda", "pytorch", "bandwidth", "e2e", "e2e_opt"])
     p.add_argument("--ckpt-dir", default="/root/autodl-tmp/deepseek-v32-partial")
     p.add_argument("--long-ctx", type=int, default=16384)
     args = p.parse_args()
@@ -358,6 +468,7 @@ def main():
     if args.suite in ("all", "ablation"): suite_ablation(args.ckpt_dir, args.long_ctx)
     if args.suite in ("all", "fp8"): suite_fp8(args.ckpt_dir, args.long_ctx)
     if args.suite in ("all", "cuda"): suite_cuda(args.ckpt_dir, args.long_ctx)
+    if args.suite in ("all", "e2e_opt"): suite_e2e_opt(args.ckpt_dir, args.long_ctx)
     if args.suite in ("all", "pytorch"): suite_pytorch()
     if args.suite in ("all", "bandwidth"): suite_bandwidth()
     if args.suite in ("all", "e2e"): suite_e2e()

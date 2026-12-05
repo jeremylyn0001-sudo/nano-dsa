@@ -16,11 +16,20 @@ from nano_dsa import (
     SamplingParams,
     ThreeStreamKVCache,
 )
-from nano_dsa.kernels.cuda_ops import fast_topk, fp8_absorb_o, fp8_absorb_q, fused_rmsnorm, fused_rope, has_cuda_ops
+from nano_dsa.kernels.cuda_ops import (
+    fast_topk,
+    fp8_absorb_o,
+    fp8_absorb_q,
+    fused_add_rmsnorm,
+    fused_rmsnorm,
+    fused_rope,
+    fused_swiglu,
+    has_cuda_ops,
+)
 from nano_dsa.kernels.dsa_decode import HAS_TRITON, dsa_sparse_decode
 from nano_dsa.kernels.fp8_linear import FP8BlockLinear
 from nano_dsa.model import AttnMode, ForwardContext, MLADSA, RotaryEmbedding
-from nano_dsa.weights import dequant_fp8_block
+from nano_dsa.weights import dequant_fp8_block, quantize_fp8_block
 
 
 def _device():
@@ -159,17 +168,19 @@ def test_fp8_block_linear_matches_bf16():
 def test_cuda_fast_topk_and_fused_rmsnorm():
     torch.manual_seed(5)
     dev = torch.device("cuda")
-    # 1. Exact Top-K set equality (including -inf and tie values)
-    scores = torch.randn(4, 16384, device=dev, dtype=torch.float32)
-    scores[:, -500:] = float("-inf")
-    scores[:, 100:120] = 3.14159  # tie cluster
-    idx_cu = fast_topk(scores, 2048, use_cuda_ext=True)
-    idx_pt = fast_topk(scores, 2048, use_cuda_ext=False)
-    for b in range(4):
-        v_cu = scores[b, idx_cu[b].long()].sort().values
-        v_pt = scores[b, idx_pt[b].long()].sort().values
-        assert torch.equal(v_cu, v_pt), "fast_topk values must exactly match PyTorch topk"
-        assert idx_cu[b].unique().numel() == 2048, "fast_topk indices must be distinct"
+    # 1. Exact Top-K set equality (including -inf, tie values, and unaligned L%4!=0 with B>1)
+    for seq_l in (1025, 16384):
+        scores = torch.randn(4, seq_l, device=dev, dtype=torch.float32)
+        scores[:, -100:] = float("-inf")
+        scores[:, 100:120] = 3.14159  # tie cluster
+        k_t = min(2048, seq_l)
+        idx_cu = fast_topk(scores, k_t, use_cuda_ext=True)
+        idx_pt = fast_topk(scores, k_t, use_cuda_ext=False)
+        for b in range(4):
+            v_cu = scores[b, idx_cu[b].long()].sort().values
+            v_pt = scores[b, idx_pt[b].long()].sort().values
+            assert torch.equal(v_cu, v_pt), "fast_topk values must exactly match PyTorch topk"
+            assert idx_cu[b].unique().numel() == k_t, "fast_topk indices must be distinct"
 
     # 2. Fused RMSNorm matches PyTorch reference
     x = torch.randn(8, 7168, device=dev, dtype=torch.bfloat16)
@@ -203,6 +214,29 @@ def test_cuda_fast_topk_and_fused_rmsnorm():
     assert (o_ref.float() - o_cu.float()).abs().max().item() / o_ref.float().abs().max().item() < 1e-2
 
 
+    # 5. Fused Add+RMSNorm, Fused SwiGLU, Multi-Row FP8 GEMV (M=1..8), & Block-FP8 quantize
+    r = torch.randn(8, 7168, device=dev, dtype=torch.bfloat16)
+    y_ar_cu, h_ar_cu = fused_add_rmsnorm(x, r, w, 1e-6, use_cuda_ext=True)
+    y_ar_pt, h_ar_pt = fused_add_rmsnorm(x, r, w, 1e-6, use_cuda_ext=False)
+    assert (h_ar_cu.float() - h_ar_pt.float()).abs().max().item() / h_ar_pt.float().abs().max().item() < 1e-2
+    assert (y_ar_cu.float() - y_ar_pt.float()).abs().max().item() / y_ar_pt.float().abs().max().item() < 1e-2
+
+    gu = torch.randn(4, 2 * 1024, device=dev, dtype=torch.bfloat16)
+    assert (fused_swiglu(gu, use_cuda_ext=True) - fused_swiglu(gu, use_cuda_ext=False)).abs().max().item() < 2e-2
+
+    wf = (torch.randn(512, 1024, device=dev) * 0.4).to(torch.float8_e4m3fn)
+    ws = torch.rand(4, 8, device=dev, dtype=torch.float32) * 0.05 + 0.01
+    wb = dequant_fp8_block(wf, ws, dtype=torch.bfloat16)
+    for m_rows in (1, 2, 4, 8):
+        xm = torch.randn(m_rows, 1024, device=dev, dtype=torch.bfloat16) * 0.1
+        ref = torch.nn.functional.linear(xm, wb)
+        out = FP8BlockLinear(wf, ws)(xm)
+        assert (ref.float() - out.float()).abs().max().item() / ref.float().abs().max().clamp(min=1e-6).item() < 1e-2
+
+    wq, wqs = quantize_fp8_block(wb)
+    assert (wb.float() - dequant_fp8_block(wq, wqs, dtype=torch.bfloat16).float()).abs().max().item() / wb.float().abs().max().item() < 0.1
+
+
 def test_engine_e2e_continuous_batching():
     torch.manual_seed(3)
     dev = _device()
@@ -219,3 +253,41 @@ def test_engine_e2e_continuous_batching():
     assert len(outputs[0]) == len(prompts[0]) + 6
     assert len(outputs[1]) == len(prompts[1]) + 6
     assert engine.bm.num_free == ecfg.num_blocks
+
+    # Verify Prefix-Cache skip produces exact same greedy output as fresh cold run
+    p_shared = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21]
+    out_cold = engine.generate([p_shared], SamplingParams(max_tokens=5, temperature=0.0))[0]
+    out_warm = engine.generate([p_shared], SamplingParams(max_tokens=5, temperature=0.0))[0]
+    assert out_cold == out_warm
+
+    # Verify lossless greedy MTP / Speculative Decoding matches token-by-token greedy exactly
+    # Test with both an imperfect drafter (rejections + rollback) and an oracle drafter (100% accept)
+    out_spec_rand, st_rand = engine.generate_speculative(p_shared, lambda ids, k: [(ids[-1] + j + 1) % cfg.vocab_size for j in range(k)], max_tokens=5, num_spec=3)
+    assert out_spec_rand == out_cold, f"Speculative mismatch: {out_spec_rand} vs {out_cold}"
+    out_spec_oracle, st_oracle = engine.generate_speculative(p_shared, lambda ids, k: out_cold[len(ids) : len(ids) + k], max_tokens=5, num_spec=3)
+    assert out_spec_oracle == out_cold and st_oracle["accept_rate"] == 1.0 and st_oracle["steps"] <= 2
+    assert engine.bm.num_free == ecfg.num_blocks
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="Requires CUDA + Triton")
+def test_fp8_kv_cache_accuracy_and_memory():
+    torch.manual_seed(6)
+    dev = torch.device("cuda")
+    cfg = ModelConfig.tiny()
+    e_bf = NanoDSAEngine(cfg, EngineConfig(block_size=8, num_blocks=32, use_cuda_graph=False, dtype="bfloat16", kv_dtype="auto"), device=dev)
+    e_fp8 = NanoDSAEngine(cfg, EngineConfig(block_size=8, num_blocks=32, use_cuda_graph=False, dtype="bfloat16", kv_dtype="fp8"), device=dev)
+    e_fp8.model.load_state_dict(e_bf.model.state_dict())
+    assert e_fp8.kv_cache.memory_bytes() < e_bf.kv_cache.memory_bytes() * 0.65
+
+    prompt = list(range(1, 25))
+    bt = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=dev)
+    pos = torch.arange(len(prompt), device=dev)
+    slots = torch.arange(len(prompt), dtype=torch.int32, device=dev)
+    slen = torch.tensor([len(prompt)], dtype=torch.int32, device=dev)
+    tok = torch.tensor(prompt, dtype=torch.long, device=dev)
+    with torch.inference_mode():
+        l_bf = e_bf.model(tok, ForwardContext(True, pos, slots, bt, slen, len(prompt), e_bf.kv_cache, [0, len(prompt)]))[-1:]
+        l_fp8 = e_fp8.model(tok, ForwardContext(True, pos, slots, bt, slen, len(prompt), e_fp8.kv_cache, [0, len(prompt)]))[-1:]
+    lr, lo = torch.nn.functional.log_softmax(l_bf.float(), -1), torch.nn.functional.log_softmax(l_fp8.float(), -1)
+    kl = (lr.exp() * (lr - lo)).sum(-1).mean().item()
+    assert kl < 1e-2, f"FP8 KV cache KL too high: {kl}"

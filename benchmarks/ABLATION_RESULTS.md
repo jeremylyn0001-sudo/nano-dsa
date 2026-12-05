@@ -139,13 +139,44 @@
 
 ---
 
-## 五、引擎 E2E 与其他基准对照摘要
+## 五、全链路 E2E 优化实测（Priority 1–3：RTX 4090 D, `--suite e2e_opt` & `--suite e2e`）
 
-- **4K~64K Top-K Split-K 核函数提速（`bench_dsa.py`, `H=16`）**：较非切分基线（`num_splits=1`）提速 **2.87× ~ 3.37×**，套 CUDA Graph 进一步降延 **82%**；
-- **12 层 7.14B 全引擎 E2E（`bench_e2e.py`）**：
-  - Continuous Batching (`B=4, Prompt=1024, Gen=32`)：TPOT `29.24 ms → 18.51 ms`（吞吐 `136.8 → 216.1 tok/s`，**1.58×**）
-  - 16K 全模型单步 Decode (`B=1`)：`34.76 ms → 6.43 ms`（**155.5 tok/s，5.40× vs expanded，-70.1% vs eager**）
-- **MoE Packed Grouped GEMM（`bench_moe_ep.py`, 1-GPU 预览）**：较 Padded EP 吞吐提升 **+71.4%**，FP16 误差 **`0.00000`**，GPU 控制面开销 `2.11%~3.44%`（双卡真实 PCIe All-to-All 下可进一步压至 `<2%`）。
+### 5.1 Multi-Row CUDA `fp8_gemv (M=1..8)` 与融合算子（CUDA Graph）
+
+| 算子 / 形状 | BF16 / PyTorch | CUDA C++ 融合版 | 加速比 | 有效带宽 / 吞吐 |
+| :--- | ---: | ---: | ---: | ---: |
+| `fp8_gemv` `36864×7168`, `M=1` | 580.63 μs | **272.10 μs** | **2.13×** | **971.5 GB/s**（96.4% 峰值）/ 3,675 tok/s |
+| `fp8_gemv` `36864×7168`, `M=2` | 567.15 μs | **271.89 μs** | **2.09×** | **972.5 GB/s**（96.5% 峰值）/ 7,356 tok/s |
+| `fp8_gemv` `36864×7168`, `M=4` | 567.21 μs | **273.78 μs** | **2.07×** | **966.5 GB/s**（95.9% 峰值）/ 14,610 tok/s |
+| `fp8_gemv` `36864×7168`, `M=8` | 566.10 μs | **294.19 μs** | **1.92×** | **900.6 GB/s** / 27,193 tok/s |
+| `fused_add_rmsnorm` `(1, 7168)` | 12.14 μs | **4.40 μs** | **2.76×** | 单趟合并 Residual-Add + RMSNorm |
+| `fused_swiglu` `(1, 18432)` | 7.09 μs | **4.10 μs** | **1.73×** | 128-bit `uint4` 融合 `gate_up` SwiGLU |
+
+### 5.2 真实 DeepSeek-V3.2 3L 全模型 E2E 演进（`B=1, L=16384`, CUDA Graph）
+
+| 阶段 | 配置 | 3L 全模型延迟 | 吞吐 | KV 显存 | `\|Δ log-loss\|` | `KL` | 精度验收 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **S11a** | 全 FP8 + `fused_add_rmsnorm` + 融合 `gate_up/SwiGLU` | 3.906 ms | 256.0 tok/s | 70.9 MB | **0.00001** | **0.00000** | **PASS** |
+| **S11b** | + **FP8 E4M3 KV Cache**（`kv_latent` & `index_k`） | 3.986 ms | 250.9 tok/s | **39.1 MB (-44.9%)** | **0.00006** | **0.00000** | **PASS** |
+| **S11c** | + **`1×128` Per-Row Block-FP8 `lm_head`** | **3.322 ms** | **301.0 tok/s** | **39.1 MB (-44.9%)** | **0.00022** | **0.00011** | **PASS** |
+
+### 5.3 MTP / 投机解码多 Token 并行验证（真实 V3.2 3L Full FP8, `L=16384`）
+
+| 单步验证 Token 数 `Q` | 单步耗时 | 峰值有效吞吐 | 相对 `Q=1` |
+| ---: | ---: | ---: | ---: |
+| `Q = 1` | 3.089 ms | 323.7 tok/s | 1.00× |
+| `Q = 2` | 3.234 ms | **618.5 tok/s** | **1.91×** |
+| `Q = 4` | 3.490 ms | **1,146.0 tok/s** | **3.54×** |
+| `Q = 8` | 4.088 ms | **1,957.1 tok/s** | **6.05×** |
+
+### 5.4 Chunked Flash-DSA Prefill + Prefix-Cache 跳过重算 & 12L Continuous Batching
+
+- **真实 V3.2 3L 长文本 Prefill TTFT**（消除原 $O(L^2)$ 显存爆炸）：
+  - `L = 2048`：冷启动 Flash-DSA Prefill **`176.31 ms`** → 90% 前缀命中 **`23.87 ms`（7.39× TTFT 提速）**
+  - `L = 8192`：冷启动 Flash-DSA Prefill **`1,201.06 ms`** → 90% 前缀命中 **`94.77 ms`（12.67× TTFT 提速）**
+- **12 层全引擎 Continuous Batching（`B=4, Prompt=1024, Gen=32`, `--suite e2e`）**：
+  - Prefix-Cache 跳过 + Flash-DSA Prefill + CUDA Graph 内置 GPU 贪心采样：TTFT **`34.53 ms`**，TPOT **`28.33 ms → 16.81 ms`**（吞吐 **`141.2 → 238.0 tok/s`，1.69×** vs `expanded_masked`，**2.01×** vs Eager）
+- **MoE Packed Grouped GEMM（`bench_moe_ep.py`, 1-GPU 预览）**：较 Padded EP 吞吐提升 **+71.4%**，FP16 误差 **`0.00000`**，GPU 控制面开销 `2.11%~3.44%`。
 
 ---
 
@@ -154,12 +185,14 @@
 ```bash
 cd /root/autodl-tmp/nano-dsa
 
-# 0. 全套精度与端到端单测（覆盖 Split-K、Grouped MoE、FP8 W8A16）
+# 0. 全套精度与端到端单测（9 项全覆盖：Split-K、Grouped MoE、FP8 W8A16、8 个 CUDA 算子、FP8 KV、Prefix Skip、MTP 投机解码）
 pytest -v tests/test_all.py
 
 # 1. 统一单卡基准入口（可单独指定 suite 或 --suite all 一次全跑）
 python benchmarks/bench_v32.py --suite ablation   # 真实 V3.2 逐步消融 + |dLogL| & KL < 1e-2
-python benchmarks/bench_v32.py --suite fp8        # 原生 FP8 W8A16 权重重算 (905 GB/s) vs cuBLAS BF16
+python benchmarks/bench_v32.py --suite fp8        # 原生 FP8 W8A16 权重重算 vs cuBLAS BF16
+python benchmarks/bench_v32.py --suite cuda       # CUDA C++ 算子基准 + S10 (0.258 ms/L)
+python benchmarks/bench_v32.py --suite e2e_opt    # Multi-Row FP8 GEMV / Add+RMSNorm / SwiGLU / FP8 KV / FP8 lm_head / MTP / Flash-DSA Prefill
 python benchmarks/bench_v32.py --suite pytorch    # vs PyTorch 2.8 SDPA & torch.compile(reduce-overhead)
 python benchmarks/bench_v32.py --suite bandwidth  # 冷启动 L2 Flush 真实 HBM 带宽压测
 python benchmarks/bench_v32.py --suite e2e        # 12 层全引擎 Continuous Batching E2E
