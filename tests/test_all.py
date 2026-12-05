@@ -16,6 +16,7 @@ from nano_dsa import (
     SamplingParams,
     ThreeStreamKVCache,
 )
+from nano_dsa.kernels.cuda_ops import fast_topk, fused_rmsnorm, has_cuda_ops
 from nano_dsa.kernels.dsa_decode import HAS_TRITON, dsa_sparse_decode
 from nano_dsa.kernels.fp8_linear import FP8BlockLinear
 from nano_dsa.model import AttnMode, ForwardContext, MLADSA, RotaryEmbedding
@@ -152,6 +153,30 @@ def test_fp8_block_linear_matches_bf16():
         out = FP8BlockLinear(wf, ws)(x)
         rel = (ref.float() - out.float()).abs().max().item() / ref.float().abs().max().clamp(min=1e-6).item()
         assert rel < 1e-2
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and has_cuda_ops()), reason="Requires CUDA C++ extension")
+def test_cuda_fast_topk_and_fused_rmsnorm():
+    torch.manual_seed(5)
+    dev = torch.device("cuda")
+    # 1. Exact Top-K set equality (including -inf and tie values)
+    scores = torch.randn(4, 16384, device=dev, dtype=torch.float32)
+    scores[:, -500:] = float("-inf")
+    scores[:, 100:120] = 3.14159  # tie cluster
+    idx_cu = fast_topk(scores, 2048, use_cuda_ext=True)
+    idx_pt = fast_topk(scores, 2048, use_cuda_ext=False)
+    for b in range(4):
+        v_cu = scores[b, idx_cu[b].long()].sort().values
+        v_pt = scores[b, idx_pt[b].long()].sort().values
+        assert torch.equal(v_cu, v_pt), "fast_topk values must exactly match PyTorch topk"
+        assert idx_cu[b].unique().numel() == 2048, "fast_topk indices must be distinct"
+
+    # 2. Fused RMSNorm matches PyTorch reference
+    x = torch.randn(8, 7168, device=dev, dtype=torch.bfloat16)
+    w = torch.randn(7168, device=dev, dtype=torch.bfloat16)
+    y_cu = fused_rmsnorm(x, w, 1e-6, use_cuda_ext=True)
+    y_pt = fused_rmsnorm(x, w, 1e-6, use_cuda_ext=False)
+    assert (y_cu - y_pt).abs().max().item() < 1e-2
 
 
 def test_engine_e2e_continuous_batching():

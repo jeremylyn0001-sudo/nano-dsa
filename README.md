@@ -12,7 +12,8 @@
 - **手写 Triton 算子全面超越 PyTorch 2.8 原生与 `torch.compile`**：
   - 稀疏分页动态 Split-K Flash-Decoding 算子（`K=2048`）：相比 `torch.compile(mode="reduce-overhead")` 提速 **3.02× ~ 15.06×**，相比 PyTorch SDPA Full 提速 **16.4× ~ 234×**；`nsys` 实测单核中位仅 **`21.4 μs`**，冷 L2 Flush 有效带宽达 **`671 GB/s`**（实测 Copy 上限的 71.7%）。
   - 原生 `128×128` 分块 **FP8 权重即时反量化重算（Triton `W8A16`）**：在真实 V3.2 权重矩阵上跑出 **`905.1 GB/s`**（达 4090 D 实测显存上限 `936.2 GB/s` 的 **96.7%**、理论峰值 `1,008 GB/s` 的 **89.8%**），较 cuBLAS BF16 提速 **1.56× ~ 2.46×**，较 CUTLASS BF16（`B=8`）提速 **1.80×**。
-- **端到端严格无损**：真实 V3.2 3 层 DSA 从展开基线 `10.18 ms/层` 压到 **`0.406 ms/层`（2,462.8 tok/s/层，25.1× 提速，相对 PyTorch HF+SDPA 5.38×）**，完整 3 层 Block（DSA + Dense FFN）压到 **`4.486 ms`（扣掉 `lm_head` 后每完整 671B 尺寸层仅 `0.80 ms`）**，对数损失偏差 **`|Δ log-loss| = 0.000041`**、**`KL = 0.000004`**。
+- **端到端严格无损**：真实 V3.2 3 层 DSA 从展开基线 `10.18 ms/层` 压到 **`0.350 ms/层`（2,855.3 tok/s/层，29.1× 提速，相对 PyTorch HF+SDPA 6.24×，相对 `torch.compile(RO)` 5.96×）**，完整 3 层 Block（DSA + Dense FFN）压到 **`4.316 ms`（扣掉 `lm_head` 后每完整 671B 尺寸层仅 `~0.75 ms`）**，对数损失偏差 **`|Δ log-loss| = 0.000032`**、**`KL = 0.000004`**。
+- **Profiling 驱动精准下沉 CUDA C++**：通过 `nsys` 定位出 PyTorch `sbtopk`（`76.6 μs`）与拆碎的 `RMSNorm`（`12~25 μs`）为剩余热点，新增单文件 CUDA C++ 扩展 [dsa_ops.cu](nano_dsa/kernels/csrc/dsa_ops.cu)（8-bit 4-Pass Radix-Histogram 精确 Top-K + 128-bit `uint4` 向量化融合 RMSNorm），单算子分别提速 **2.86×~3.23×** 和 **2.76×~6.06×**，端到端再降延 **9.0%**。
 
 ---
 
@@ -83,7 +84,8 @@ Input Tokens
 | **S3** | + 跨层 IndexShare（`NoSplit S=1`） | 0.741 ms | 1,350.2 | 13.75× | 0.00000 | 0.00000 |
 | **S5** | + 动态 Split-K + 预打包 `bmm` + 融合 `qkv_a` | 0.708 ms | 1,412.6 | 14.38× | 0.00001 | 0.00000 |
 | **S7** | + 分桶 CUDA Graph（BF16 最优版） | 0.519 ms | 1,928.2 | 19.61× | 0.00001 | 0.00000 |
-| **S8** | **+ 原生 128×128 分块 FP8 权重重算（W8A16）** | **0.406 ms** | **2,462.8** | **25.07×** | **0.00004** | **0.00000** |
+| **S8** | + 原生 128×128 分块 FP8 权重重算（W8A16） | 0.385 ms | 2,597.6 | 26.44× | 0.00004 | 0.00000 |
+| **S9** | **+ CUDA C++ `fast_topk` + `fused_rmsnorm`** | **0.350 ms** | **2,855.3** | **29.09×** | **0.00003** | **0.00000** |
 
 ### 2. 对比 PyTorch 2.8 原生强基线（`B=1, L=16384`）
 
@@ -91,7 +93,9 @@ Input Tokens
 | :--- | ---: | ---: | ---: | ---: |
 | 单算子 Decode（`H=16, 64K`） | 0.8368 ms | 0.2002 ms | **0.0133 ms** | **15.06×** vs compile / **62.95×** vs SDPA |
 | 单算子 Decode（`H=128, 64K`） | 6.5745 ms | 0.2123 ms | **0.0281 ms** | **7.56×** vs compile / **234.17×** vs SDPA |
-| 真实 V3.2 3 层 DSA（`16K`） | 2.183 ms/L | 2.086 ms/L | **0.406 ms/L (S8)** | **5.14×** vs compile / **5.38×** vs SDPA |
+| `fast_topk`（`8×16K, K=2048`） | 78.87 μs | — | **24.45 μs (CUDA)** | **3.23×** |
+| `fused_rmsnorm`（`64×7168`） | 24.94 μs | — | **4.12 μs (CUDA)** | **6.06×** |
+| 真实 V3.2 3 层 DSA（`16K`） | 2.183 ms/L | 2.086 ms/L | **0.350 ms/L (S9)** | **5.96×** vs compile / **6.24×** vs SDPA |
 | 真实 V3.2 `ffn_gate` GEMV | 0.2719 ms (cuBLAS) | — | **0.1460 ms (905 GB/s)** | **1.86×**（B=8 达 **2.05×**） |
 
 ---
@@ -104,6 +108,8 @@ nano-dsa/
 │   ├── config.py              # DeepSeek-V2-Lite / V3.2 配置与 IndexShare 调度 (93 行)
 │   ├── kv_cache.py            # 前缀哈希分页 BlockManager + 三流分页潜缓存池 (152 行)
 │   ├── kernels/
+│   │   ├── csrc/dsa_ops.cu    # CUDA C++ 8-bit Radix fast_topk + 128-bit 向量化 fused_rmsnorm
+│   │   ├── cuda_ops.py        # CUDA C++ JIT 加载与自动回退封装
 │   │   ├── dsa_decode.py      # Triton 三流 KV 写入 / 分页 Indexer / Top-K 动态 Split-K (277 行)
 │   │   ├── fp8_linear.py      # Triton 128×128 分块 FP8 W8A16 GEMV/GEMM (139 行)
 │   │   └── grouped_moe.py     # Triton Grouped SwiGLU MoE GEMM (147 行)
@@ -160,7 +166,10 @@ python benchmarks/bench_v32.py --suite ablation --ckpt-dir "$CKPT" --long-ctx 16
 # (2) 原生 FP8 W8A16 权重重算 (905 GB/s) vs cuBLAS BF16 + 真实 3 层 V3.2 对照
 python benchmarks/bench_v32.py --suite fp8 --ckpt-dir "$CKPT" --long-ctx 16384
 
-# (3) 对比 PyTorch 2.8 SDPA & torch.compile(mode="reduce-overhead")
+# (3) CUDA C++ fast_topk & fused_rmsnorm vs PyTorch 原生 + S8 -> S9 整层收益
+python benchmarks/bench_v32.py --suite cuda --ckpt-dir "$CKPT" --long-ctx 16384
+
+# (4) 对比 PyTorch 2.8 SDPA & torch.compile(mode="reduce-overhead")
 python benchmarks/bench_v32.py --suite pytorch
 
 # (4) 160MB L2 Flush 冷启动真实 HBM 显存带宽饱和曲线

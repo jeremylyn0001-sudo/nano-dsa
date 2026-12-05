@@ -1,3 +1,4 @@
+from .cuda_ops import fast_topk, fused_rmsnorm, has_cuda_ops
 from .dsa_decode import (
     HAS_TRITON,
     compute_num_kv_splits,
@@ -10,6 +11,9 @@ from .grouped_moe import grouped_swiglu_moe
 
 __all__ = [
     "HAS_TRITON",
+    "has_cuda_ops",
+    "fast_topk",
+    "fused_rmsnorm",
     "compute_num_kv_splits",
     "store_three_stream_kv",
     "dsa_indexer_score_paged",

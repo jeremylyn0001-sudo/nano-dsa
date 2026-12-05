@@ -121,6 +121,20 @@
 | **完整 3 层 Block（DSA + Dense FFN）** | 5.919 ms (`168.9 tok/s`) | **4.486 ms (`222.9 tok/s`)** | **1.32×**（vs S1 **7.82×**） |
 | **精度验证（vs S7 BF16）** | 基准 | **`\|Δ log-loss\| = 0.000041`, `KL = 0.000004`** | **PASS (`< 1e-2`)** |
 
+### 4.3 S9：精准下沉 CUDA C++（`fast_topk` + `fused_rmsnorm`，`--suite cuda`）
+
+| 算子 / 整层 | 规格 | PyTorch 原生 | **CUDA C++ (`dsa_ops.cu`)** | **提速** |
+| :--- | :---: | ---: | ---: | ---: |
+| `fast_topk`（8-bit Radix-Histogram） | `(1, 4096), K=2048` | 32.07 μs | **11.22 μs** | **2.86×** |
+| `fast_topk`（8-bit Radix-Histogram） | `(1, 16384), K=2048` | 76.57 μs | **26.24 μs** | **2.92×** |
+| `fast_topk`（8-bit Radix-Histogram） | `(8, 16384), K=2048` | 78.87 μs | **24.45 μs** | **3.23×** |
+| `fused_rmsnorm`（128-bit `uint4`） | `(1, 7168), BF16` | 12.23 μs | **4.42 μs** | **2.76×** |
+| `fused_rmsnorm`（128-bit `uint4`） | `(8, 7168), BF16` | 16.47 μs | **4.36 μs** | **3.77×** |
+| `fused_rmsnorm`（128-bit `uint4`） | `(64, 7168), BF16` | 24.94 μs | **4.12 μs** | **6.06×** |
+| **真实 V3.2 3L 纯 DSA（S8 → S9）** | **`B=1, L=16384, FP8`** | **0.385 ms/L** | **0.350 ms/L (`2,855 tok/s/L`)** | **1.10×（vs S1 29.1×，vs PyTorch SDPA 6.24×）** |
+
+> `S9` 整网 `|Δ log-loss| = 0.000032`、`KL = 0.000004`，`fast_topk` 与 PyTorch `topk` 在含 `-inf` 与等值簇输入下保持 `torch.equal` 位级一致。
+
 ---
 
 ## 五、引擎 E2E 与其他基准对照摘要

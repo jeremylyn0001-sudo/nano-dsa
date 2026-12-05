@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
+from .kernels.cuda_ops import fast_topk, fused_rmsnorm
 from .kernels.dsa_decode import dsa_indexer_score_paged, dsa_sparse_decode, store_three_stream_kv
 from .kernels.fp8_linear import FP8BlockLinear, fp8_block_linear
 from .kv_cache import ThreeStreamKVCache
@@ -39,6 +40,7 @@ class ForwardContext:
     use_packed_bmm: bool = True
     block_h: int = 16
     reuse_workspace: bool = True
+    use_cuda_ops: bool = True
 
 
 class RMSNorm(nn.Module):
@@ -47,9 +49,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = x.float()
-        return (y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight.float()).to(x.dtype)
+    def forward(self, x: torch.Tensor, use_cuda_ext: bool = True) -> torch.Tensor:
+        return fused_rmsnorm(x, self.weight, self.eps, use_cuda_ext=use_cuda_ext)
 
 
 class RotaryEmbedding(nn.Module):
@@ -94,9 +95,9 @@ class LightningIndexer(nn.Module):
         causal = torch.triu(torch.ones((L, L), device=q.device, dtype=torch.bool), diagonal=1)
         return scores.masked_fill(causal, float("-inf")).topk(min(self.topk, L), dim=-1).indices.to(torch.int32)
 
-    def select_decode(self, q, w, idx_k_pool, block_table, seq_lens, max_seq_len: int) -> torch.Tensor:
+    def select_decode(self, q, w, idx_k_pool, block_table, seq_lens, max_seq_len: int, use_cuda_ops: bool = True) -> torch.Tensor:
         scores = dsa_indexer_score_paged(q, w, idx_k_pool, block_table, seq_lens, max_seq_len)
-        return scores.topk(min(self.topk, max_seq_len), dim=-1).indices.to(torch.int32)
+        return fast_topk(scores, min(self.topk, max_seq_len), use_cuda_ext=use_cuda_ops)
 
 
 class MLADSA(nn.Module):
@@ -198,7 +199,7 @@ class MLADSA(nn.Module):
                 pool = idx_pool if idx_pool is not None else ctx.kv_cache.index_k[0]
                 if idx_pool is None:
                     store_three_stream_kv(kv_latent, k_rope, k_idx, kv_pool, kr_pool, pool, ctx.slot_mapping)
-                topk = self.indexer.select_decode(q_idx, w_idx, pool, ctx.block_table, ctx.seq_lens, ctx.max_seq_len)
+                topk = self.indexer.select_decode(q_idx, w_idx, pool, ctx.block_table, ctx.seq_lens, ctx.max_seq_len, use_cuda_ops=ctx.use_cuda_ops)
                 ctx.shared_topk = topk
             else:
                 topk = ctx.shared_topk

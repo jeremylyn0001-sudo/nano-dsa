@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from nano_dsa import EngineConfig, ModelConfig, NanoDSAEngine, SamplingParams
 from nano_dsa.engine import BucketedCUDAGraphRunner
-from nano_dsa.kernels import compute_num_kv_splits, dsa_sparse_decode, fp8_block_linear
+from nano_dsa.kernels import compute_num_kv_splits, dsa_sparse_decode, fast_topk, fp8_block_linear, fused_rmsnorm, has_cuda_ops
 from nano_dsa.model import AttnMode, ForwardContext
 from nano_dsa.weights import dequant_fp8_block, load_deepseek_v32_layers
 
@@ -275,15 +275,56 @@ def suite_e2e(layers: int = 12):
         print(f"{label:22s} | {ttft:9.2f} | {tpot:9.2f} | {(4*steps)/(dec_ms*1e-3):10.1f} | {base/tpot:6.2f}x")
 
 
+@torch.inference_mode()
+def suite_cuda(ckpt_dir: str, L: int = 16384):
+    assert has_cuda_ops(), "CUDA C++ extension failed to compile (requires nvcc)."
+    dev = torch.device("cuda")
+    print("\n=== [CUDA-1] fast_topk (CUDA 8-bit Radix-Histogram) vs PyTorch topk (K=2048, CUDA Graph) ===")
+    print(f"{'Shape (B,L)':>14s} | {'PyTorch(us)':>11s} | {'CUDA C++(us)':>12s} | {'Speedup':>8s}")
+    for bsz, seq_l in [(1, 4096), (1, 16384), (1, 65536), (8, 16384)]:
+        sc = torch.randn(bsz, seq_l, device=dev, dtype=torch.float32)
+        t_pt = time_graph_ms(lambda: fast_topk(sc, 2048, use_cuda_ext=False)) * 1e3
+        t_cu = time_graph_ms(lambda: fast_topk(sc, 2048, use_cuda_ext=True)) * 1e3
+        print(f"{f'({bsz},{seq_l})':>14s} | {t_pt:11.2f} | {t_cu:12.2f} | {t_pt/t_cu:7.2f}x")
+
+    print("\n=== [CUDA-2] fused_rmsnorm (128-bit vec8 CUDA) vs PyTorch RMSNorm (D=7168, BF16, CUDA Graph) ===")
+    print(f"{'Shape (B,D)':>14s} | {'PyTorch(us)':>11s} | {'CUDA C++(us)':>12s} | {'Speedup':>8s}")
+    for bsz in (1, 8, 64):
+        x = torch.randn(bsz, 7168, device=dev, dtype=torch.bfloat16)
+        w = torch.randn(7168, device=dev, dtype=torch.bfloat16)
+        t_pt = time_graph_ms(lambda: fused_rmsnorm(x, w, 1e-6, use_cuda_ext=False)) * 1e3
+        t_cu = time_graph_ms(lambda: fused_rmsnorm(x, w, 1e-6, use_cuda_ext=True)) * 1e3
+        print(f"{f'({bsz},7168)':>14s} | {t_pt:11.2f} | {t_cu:12.2f} | {t_pt/t_cu:7.2f}x")
+
+    # End-to-end impact on real DeepSeek-V3.2 3L FP8 W8A16: S8 (PyTorch topk+RMSNorm) vs S9 (+CUDA C++ ops)
+    eng = _load_v32(ckpt_dir, num_blocks=1100, keep_fp8=True)
+    eng.kv_cache.kv_latent.normal_(std=0.02); eng.kv_cache.k_rope.normal_(std=0.02); eng.kv_cache.index_k.normal_(std=0.02)
+    tok, x, bt, pos, slot, slen = _make_decode_inputs(eng, 1, L)
+
+    def run_dsa(use_cu: bool):
+        ctx = ForwardContext(False, pos, slot, bt, slen, L, eng.kv_cache, use_cuda_ops=use_cu)
+        h = x
+        for lyr in eng.model.layers:
+            h = lyr.attn(lyr.attn_norm(h, use_cuda_ext=use_cu), ctx, eng.model.rope_mla, eng.model.rope_idx)
+        return h
+
+    ms_s8 = time_graph_ms(lambda: run_dsa(False)) / 3.0
+    ms_s9 = time_graph_ms(lambda: run_dsa(True)) / 3.0
+    print(f"\n=== [CUDA-3] REAL V3.2 3L Pure DSA FP8 (B=1, L={L}, CUDA Graph) ===")
+    print(f"  S8 (Triton FP8 + PT topk/RMSNorm) : {ms_s8:.3f} ms/L ({1/(ms_s8*1e-3):.1f} tok/s/L)")
+    print(f"  S9 (+CUDA fast_topk+fused_rmsnorm): {ms_s9:.3f} ms/L ({1/(ms_s9*1e-3):.1f} tok/s/L)  [{ms_s8/ms_s9:.2f}x, -{(1-ms_s9/ms_s8)*100:.1f}%]")
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--suite", default="all", choices=["all", "ablation", "fp8", "pytorch", "bandwidth", "e2e"])
+    p.add_argument("--suite", default="all", choices=["all", "ablation", "fp8", "cuda", "pytorch", "bandwidth", "e2e"])
     p.add_argument("--ckpt-dir", default="/root/autodl-tmp/deepseek-v32-partial")
     p.add_argument("--long-ctx", type=int, default=16384)
     args = p.parse_args()
     print(f"GPU: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__}")
     if args.suite in ("all", "ablation"): suite_ablation(args.ckpt_dir, args.long_ctx)
     if args.suite in ("all", "fp8"): suite_fp8(args.ckpt_dir, args.long_ctx)
+    if args.suite in ("all", "cuda"): suite_cuda(args.ckpt_dir, args.long_ctx)
     if args.suite in ("all", "pytorch"): suite_pytorch()
     if args.suite in ("all", "bandwidth"): suite_bandwidth()
     if args.suite in ("all", "e2e"): suite_e2e()
