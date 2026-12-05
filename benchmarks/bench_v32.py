@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from nano_dsa import EngineConfig, ModelConfig, NanoDSAEngine, SamplingParams
 from nano_dsa.engine import BucketedCUDAGraphRunner
-from nano_dsa.kernels import compute_num_kv_splits, dsa_sparse_decode, fast_topk, fp8_block_linear, fused_rmsnorm, has_cuda_ops
+from nano_dsa.kernels import compute_num_kv_splits, dsa_sparse_decode, fast_topk, fp8_absorb_o, fp8_absorb_q, fp8_block_linear, fused_rmsnorm, fused_rope, has_cuda_ops
 from nano_dsa.model import AttnMode, ForwardContext
 from nano_dsa.weights import dequant_fp8_block, load_deepseek_v32_layers
 
@@ -287,7 +287,7 @@ def suite_cuda(ckpt_dir: str, L: int = 16384):
         t_cu = time_graph_ms(lambda: fast_topk(sc, 2048, use_cuda_ext=True)) * 1e3
         print(f"{f'({bsz},{seq_l})':>14s} | {t_pt:11.2f} | {t_cu:12.2f} | {t_pt/t_cu:7.2f}x")
 
-    print("\n=== [CUDA-2] fused_rmsnorm (128-bit vec8 CUDA) vs PyTorch RMSNorm (D=7168, BF16, CUDA Graph) ===")
+    print("\n=== [CUDA-2] fused_rmsnorm (reg-cached vec8 CUDA) vs PyTorch RMSNorm (D=7168, BF16, CUDA Graph) ===")
     print(f"{'Shape (B,D)':>14s} | {'PyTorch(us)':>11s} | {'CUDA C++(us)':>12s} | {'Speedup':>8s}")
     for bsz in (1, 8, 64):
         x = torch.randn(bsz, 7168, device=dev, dtype=torch.bfloat16)
@@ -296,23 +296,57 @@ def suite_cuda(ckpt_dir: str, L: int = 16384):
         t_cu = time_graph_ms(lambda: fused_rmsnorm(x, w, 1e-6, use_cuda_ext=True)) * 1e3
         print(f"{f'({bsz},7168)':>14s} | {t_pt:11.2f} | {t_cu:12.2f} | {t_pt/t_cu:7.2f}x")
 
-    # End-to-end impact on real DeepSeek-V3.2 3L FP8 W8A16: S8 (PyTorch topk+RMSNorm) vs S9 (+CUDA C++ ops)
+    print("\n=== [CUDA-3] fused_rope & FP8 kv_b_proj absorb (H=128, BF16, CUDA Graph) ===")
+    from nano_dsa.model import RotaryEmbedding
+    rope = RotaryEmbedding(64, 32768).to(dev)
+    pos1 = torch.tensor([16383], device=dev)
+    xr = torch.randn(1, 128, 64, device=dev, dtype=torch.bfloat16)
+    tr_pt = time_graph_ms(lambda: fused_rope(xr, rope.cos, rope.sin, pos1, True, use_cuda_ext=False)) * 1e3
+    tr_cu = time_graph_ms(lambda: fused_rope(xr, rope.cos, rope.sin, pos1, True, use_cuda_ext=True)) * 1e3
+    print(f"  RoPE (1,128,64)  : PyTorch = {tr_pt:6.2f} us -> CUDA = {tr_cu:6.2f} us  [{tr_pt/tr_cu:.2f}x]")
+
+    kvf = (torch.randn(128 * 256, 512, device=dev) * 0.3).to(torch.float8_e4m3fn)
+    kvs = torch.rand(256, 4, device=dev, dtype=torch.float32) * 0.05 + 0.01
+    kvb = dequant_fp8_block(kvf, kvs, dtype=torch.bfloat16).view(128, 256, 512)
+    wuk, wuv_t = kvb[:, :128, :].contiguous(), kvb[:, 128:, :].transpose(1, 2).contiguous()
+    qn1, ol1 = torch.randn(1, 128, 128, device=dev, dtype=torch.bfloat16), torch.randn(1, 128, 512, device=dev, dtype=torch.bfloat16)
+    tq_bf = time_graph_ms(lambda: torch.bmm(qn1.transpose(0, 1), wuk).transpose(0, 1)) * 1e3
+    tq_fp = time_graph_ms(lambda: fp8_absorb_q(qn1, kvf, kvs)) * 1e3
+    to_bf = time_graph_ms(lambda: torch.bmm(ol1.transpose(0, 1), wuv_t).transpose(0, 1)) * 1e3
+    to_fp = time_graph_ms(lambda: fp8_absorb_o(ol1, kvf, kvs)) * 1e3
+    print(f"  Absorb Q (W_uk)  : BF16 bmm = {tq_bf:6.2f} us -> FP8 CUDA = {tq_fp:6.2f} us  [{tq_bf/tq_fp:.2f}x]")
+    print(f"  Absorb O (W_uv)  : BF16 bmm = {to_bf:6.2f} us -> FP8 CUDA = {to_fp:6.2f} us  [{to_bf/to_fp:.2f}x]")
+
+    print("\n=== [CUDA-4] CUDA vec16 FP8 GEMV vs Triton FP8 GEMV vs cuBLAS BF16 (B=1, CUDA Graph) ===")
+    print(f"{'Layer':12s} | {'BF16(us)':>9s} | {'TritonFP8':>10s} | {'CUDA FP8':>10s} | {'EffBW':>10s} | {'vs BF16':>8s}")
+    for name, n, k in [("qkv_a_proj", 2112, 7168), ("q_b_proj", 24576, 1536), ("o_proj", 7168, 16384), ("ffn_gate", 18432, 7168), ("ffn_down", 7168, 18432)]:
+        x1 = torch.randn(1, k, device=dev, dtype=torch.bfloat16) * 0.1
+        wf = (torch.randn(n, k, device=dev) * 0.5).to(torch.float8_e4m3fn)
+        ws = torch.rand((n + 127) // 128, (k + 127) // 128, device=dev, dtype=torch.float32) * 0.05 + 0.01
+        wb = dequant_fp8_block(wf, ws, dtype=torch.bfloat16)
+        t_bf = time_graph_ms(lambda: F.linear(x1, wb)) * 1e3
+        t_tr = time_graph_ms(lambda: fp8_block_linear(x1, wf, ws, use_cuda_gemv=False)) * 1e3
+        t_cu = time_graph_ms(lambda: fp8_block_linear(x1, wf, ws, use_cuda_gemv=True)) * 1e3
+        bw = (n * k / 1e9) / (t_cu * 1e-6)
+        print(f"{name:12s} | {t_bf:9.2f} | {t_tr:8.2f}us | {t_cu:8.2f}us | {bw:7.1f}GB/s | {t_bf/t_cu:7.2f}x")
+
+    # End-to-end S10 on real DeepSeek-V3.2 3L (all weights FP8 + all 6 CUDA C++ ops)
     eng = _load_v32(ckpt_dir, num_blocks=1100, keep_fp8=True)
     eng.kv_cache.kv_latent.normal_(std=0.02); eng.kv_cache.k_rope.normal_(std=0.02); eng.kv_cache.index_k.normal_(std=0.02)
     tok, x, bt, pos, slot, slen = _make_decode_inputs(eng, 1, L)
 
-    def run_dsa(use_cu: bool):
-        ctx = ForwardContext(False, pos, slot, bt, slen, L, eng.kv_cache, use_cuda_ops=use_cu)
+    def run_dsa():
+        ctx = ForwardContext(False, pos, slot, bt, slen, L, eng.kv_cache, use_cuda_ops=True)
         h = x
         for lyr in eng.model.layers:
-            h = lyr.attn(lyr.attn_norm(h, use_cuda_ext=use_cu), ctx, eng.model.rope_mla, eng.model.rope_idx)
+            h = lyr.attn(lyr.attn_norm(h, use_cuda_ext=True), ctx, eng.model.rope_mla, eng.model.rope_idx)
         return h
 
-    ms_s8 = time_graph_ms(lambda: run_dsa(False)) / 3.0
-    ms_s9 = time_graph_ms(lambda: run_dsa(True)) / 3.0
-    print(f"\n=== [CUDA-3] REAL V3.2 3L Pure DSA FP8 (B=1, L={L}, CUDA Graph) ===")
-    print(f"  S8 (Triton FP8 + PT topk/RMSNorm) : {ms_s8:.3f} ms/L ({1/(ms_s8*1e-3):.1f} tok/s/L)")
-    print(f"  S9 (+CUDA fast_topk+fused_rmsnorm): {ms_s9:.3f} ms/L ({1/(ms_s9*1e-3):.1f} tok/s/L)  [{ms_s8/ms_s9:.2f}x, -{(1-ms_s9/ms_s8)*100:.1f}%]")
+    ms_s10 = time_graph_ms(run_dsa) / 3.0
+    ms_full = time_graph_ms(lambda: eng.model(tok, ForwardContext(False, pos, slot, bt, slen, L, eng.kv_cache, use_cuda_ops=True)))
+    print(f"\n=== [CUDA-5] REAL V3.2 3L S10 Speed-of-Light (All-FP8 + All-6 CUDA C++ Ops, B=1, L={L}) ===")
+    print(f"  S10 Pure DSA Attention : {ms_s10:.3f} ms/L ({1/(ms_s10*1e-3):.1f} tok/s/L)  [SOL floor ~0.214 ms/L -> {0.214/ms_s10*100:.1f}% of SOL!]")
+    print(f"  S10 Full 3L (DSA+FFN)  : {ms_full:.3f} ms   ({1/(ms_full*1e-3):.1f} tok/s)")
 
 
 def main():

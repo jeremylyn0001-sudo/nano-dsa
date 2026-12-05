@@ -1,4 +1,4 @@
-from .cuda_ops import fast_topk, fused_rmsnorm, has_cuda_ops
+from .cuda_ops import fast_topk, fp8_absorb_o, fp8_absorb_q, fused_rmsnorm, fused_rope, has_cuda_ops
 from .dsa_decode import (
     HAS_TRITON,
     compute_num_kv_splits,

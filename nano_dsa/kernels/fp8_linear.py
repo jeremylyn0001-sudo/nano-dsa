@@ -8,6 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .cuda_ops import fp8_gemv_cuda_opt
+
 try:
     import triton
     import triton.language as tl
@@ -92,12 +94,18 @@ if HAS_TRITON:
         )
 
 
-def fp8_block_linear(x: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
+def fp8_block_linear(x: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor, use_cuda_gemv: bool = True) -> torch.Tensor:
     """Compute x @ dequant(w_fp8, w_scale)^T with on-the-fly 128x128 block dequantization."""
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1]).contiguous()
     m, k = x2d.shape
     n = w_fp8.shape[0]
+
+    if use_cuda_gemv and m == 1:
+        y_cu = fp8_gemv_cuda_opt(x2d, w_fp8, w_scale)
+        if y_cu is not None:
+            return y_cu.view(*orig_shape[:-1], n)
+
     out = torch.empty((m, n), device=x.device, dtype=x.dtype)
 
     if HAS_TRITON and x.is_cuda:

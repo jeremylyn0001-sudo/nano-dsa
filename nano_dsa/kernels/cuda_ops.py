@@ -1,4 +1,6 @@
-"""JIT-compiled CUDA C++ ops (fast_topk + fused_rmsnorm) with seamless PyTorch fallback."""
+"""JIT-compiled CUDA C++ ops with seamless PyTorch fallbacks:
+fast_topk | fused_rmsnorm | fused_rope | fp8_gemv | fp8_absorb_q | fp8_absorb_o
+"""
 
 import os
 import torch
@@ -17,12 +19,7 @@ def _load_ext():
     try:
         from torch.utils.cpp_extension import load
         src = os.path.join(os.path.dirname(__file__), "csrc", "dsa_ops.cu")
-        _EXT = load(
-            name="nano_dsa_cuda_ops",
-            sources=[src],
-            extra_cuda_cflags=["-O3", "--use_fast_math"],
-            verbose=False,
-        )
+        _EXT = load(name="nano_dsa_cuda_ops", sources=[src], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
     except Exception:
         _EXT = None
     return _EXT
@@ -33,7 +30,6 @@ def has_cuda_ops() -> bool:
 
 
 def fast_topk(scores: torch.Tensor, k: int, use_cuda_ext: bool = True) -> torch.Tensor:
-    """Return [B, k] int32 indices of exact Top-K elements per row (unordered set)."""
     k_eff = min(k, scores.shape[-1])
     ext = _load_ext() if (use_cuda_ext and scores.is_cuda and scores.dtype == torch.float32) else None
     if ext is not None and 1024 <= scores.shape[-1] <= 32768:
@@ -42,13 +38,40 @@ def fast_topk(scores: torch.Tensor, k: int, use_cuda_ext: bool = True) -> torch.
 
 
 def fused_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, use_cuda_ext: bool = True) -> torch.Tensor:
-    """128-bit vectorized fused RMSNorm (BF16/FP16 on CUDA, PyTorch fallback otherwise)."""
-    ext = (
-        _load_ext()
-        if (use_cuda_ext and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.shape[-1] % 8 == 0)
-        else None
-    )
+    ext = _load_ext() if (use_cuda_ext and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.shape[-1] % 8 == 0) else None
     if ext is not None:
         return ext.fused_rmsnorm(x, weight, eps)
     y = x.float()
     return (y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
+
+
+def fused_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, positions: torch.Tensor, interleaved: bool = True, use_cuda_ext: bool = True) -> torch.Tensor:
+    ext = _load_ext() if (use_cuda_ext and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.ndim in (2, 3)) else None
+    if ext is not None:
+        return ext.fused_rope(x, cos, sin, positions, interleaved)
+    c, s = cos[positions].to(x.dtype), sin[positions].to(x.dtype)
+    while c.ndim < x.ndim:
+        c, s = c.unsqueeze(1), s.unsqueeze(1)
+    if interleaved:
+        x1, x2 = x[..., ::2], x[..., 1::2]
+        return torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
+    h = x.shape[-1] // 2
+    x1, x2 = x[..., :h], x[..., h:]
+    return torch.cat((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
+
+
+def fp8_gemv_cuda_opt(x2d: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor | None:
+    ext = _load_ext() if (x2d.is_cuda and x2d.shape[0] == 1 and x2d.dtype in (torch.bfloat16, torch.float16) and x2d.shape[1] % 16 == 0) else None
+    return ext.fp8_gemv(x2d, w_fp8, w_scale) if ext is not None else None
+
+
+def fp8_absorb_q(q_nope: torch.Tensor, kv_b_fp8: torch.Tensor, kv_b_scale: torch.Tensor) -> torch.Tensor:
+    ext = _load_ext()
+    assert ext is not None
+    return ext.fp8_absorb_q(q_nope, kv_b_fp8, kv_b_scale)
+
+
+def fp8_absorb_o(o_lat: torch.Tensor, kv_b_fp8: torch.Tensor, kv_b_scale: torch.Tensor) -> torch.Tensor:
+    ext = _load_ext()
+    assert ext is not None
+    return ext.fp8_absorb_o(o_lat, kv_b_fp8, kv_b_scale)

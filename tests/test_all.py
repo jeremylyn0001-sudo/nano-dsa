@@ -16,7 +16,7 @@ from nano_dsa import (
     SamplingParams,
     ThreeStreamKVCache,
 )
-from nano_dsa.kernels.cuda_ops import fast_topk, fused_rmsnorm, has_cuda_ops
+from nano_dsa.kernels.cuda_ops import fast_topk, fp8_absorb_o, fp8_absorb_q, fused_rmsnorm, fused_rope, has_cuda_ops
 from nano_dsa.kernels.dsa_decode import HAS_TRITON, dsa_sparse_decode
 from nano_dsa.kernels.fp8_linear import FP8BlockLinear
 from nano_dsa.model import AttnMode, ForwardContext, MLADSA, RotaryEmbedding
@@ -177,6 +177,30 @@ def test_cuda_fast_topk_and_fused_rmsnorm():
     y_cu = fused_rmsnorm(x, w, 1e-6, use_cuda_ext=True)
     y_pt = fused_rmsnorm(x, w, 1e-6, use_cuda_ext=False)
     assert (y_cu - y_pt).abs().max().item() < 1e-2
+
+    # 3. Fused RoPE (both interleaved=True & False) matches PyTorch reference
+    rope = RotaryEmbedding(64, 512).to(dev)
+    pos = torch.tensor([5, 17], device=dev)
+    xr = torch.randn(2, 16, 64, device=dev, dtype=torch.bfloat16)
+    for inter in (True, False):
+        r_cu = fused_rope(xr, rope.cos, rope.sin, pos, interleaved=inter, use_cuda_ext=True)
+        r_pt = fused_rope(xr, rope.cos, rope.sin, pos, interleaved=inter, use_cuda_ext=False)
+        rel = (r_cu.float() - r_pt.float()).abs().max().item() / r_pt.float().abs().max().item()
+        assert rel < 1e-2
+
+    # 4. Native FP8 kv_b_proj absorption (W_uk & W_uv) matches dequantized BF16 einsum
+    H = 16
+    kv_b_fp8 = (torch.randn(H * 256, 512, device=dev) * 0.3).to(torch.float8_e4m3fn)
+    kv_b_sc = torch.rand(H * 2, 4, device=dev, dtype=torch.float32) * 0.05 + 0.01
+    kv_b_bf16 = dequant_fp8_block(kv_b_fp8, kv_b_sc, dtype=torch.bfloat16).view(H, 256, 512)
+    qn = torch.randn(2, H, 128, device=dev, dtype=torch.bfloat16) * 0.1
+    ol = torch.randn(2, H, 512, device=dev, dtype=torch.bfloat16) * 0.1
+    q_ref = torch.einsum("bhd,hdc->bhc", qn, kv_b_bf16[:, :128, :])
+    q_cu = fp8_absorb_q(qn, kv_b_fp8, kv_b_sc)
+    assert (q_ref.float() - q_cu.float()).abs().max().item() / q_ref.float().abs().max().item() < 1e-2
+    o_ref = torch.einsum("bhc,hvc->bhv", ol, kv_b_bf16[:, 128:, :])
+    o_cu = fp8_absorb_o(ol, kv_b_fp8, kv_b_sc)
+    assert (o_ref.float() - o_cu.float()).abs().max().item() / o_ref.float().abs().max().item() < 1e-2
 
 
 def test_engine_e2e_continuous_batching():

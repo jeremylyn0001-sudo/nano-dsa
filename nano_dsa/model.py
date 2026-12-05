@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
-from .kernels.cuda_ops import fast_topk, fused_rmsnorm
+from .kernels.cuda_ops import fast_topk, fp8_absorb_o, fp8_absorb_q, fused_rmsnorm, fused_rope
 from .kernels.dsa_decode import dsa_indexer_score_paged, dsa_sparse_decode, store_three_stream_kv
 from .kernels.fp8_linear import FP8BlockLinear, fp8_block_linear
 from .kv_cache import ThreeStreamKVCache
@@ -60,16 +60,8 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("cos", freqs.cos(), persistent=False)
         self.register_buffer("sin", freqs.sin(), persistent=False)
 
-    def forward(self, x: torch.Tensor, positions: torch.Tensor, interleaved: bool = True) -> torch.Tensor:
-        cos, sin = self.cos[positions].to(x.dtype), self.sin[positions].to(x.dtype)
-        while cos.ndim < x.ndim:
-            cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-        if interleaved:
-            x1, x2 = x[..., ::2], x[..., 1::2]
-            return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
-        h = x.shape[-1] // 2
-        x1, x2 = x[..., :h], x[..., h:]
-        return torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    def forward(self, x: torch.Tensor, positions: torch.Tensor, interleaved: bool = True, use_cuda_ext: bool = True) -> torch.Tensor:
+        return fused_rope(x, self.cos, self.sin, positions, interleaved=interleaved, use_cuda_ext=use_cuda_ext)
 
 
 class LightningIndexer(nn.Module):
@@ -121,11 +113,17 @@ class MLADSA(nn.Module):
         self.is_indexer_producer = layer_idx in cfg.indexer_layer_map()
         self.indexer = LightningIndexer(cfg)
         self._w_uk = self._w_uv_t = self._qkv_a_w = self._qkv_a_fp8 = self._qkv_a_scale = None
+        self._kv_b_fp8 = self._kv_b_scale = None
 
     def prepare_fast_weights(self) -> None:
-        w = self.kv_b_proj.weight.detach().view(self.num_heads, self.d_nope + self.d_v, self.d_c)
-        self._w_uk = w[:, : self.d_nope, :].contiguous()
-        self._w_uv_t = w[:, self.d_nope :, :].transpose(1, 2).contiguous()
+        if isinstance(self.kv_b_proj, FP8BlockLinear):
+            self._kv_b_fp8, self._kv_b_scale = self.kv_b_proj.weight_fp8, self.kv_b_proj.weight_scale_inv
+            self._w_uk = self._w_uv_t = None
+        else:
+            w = self.kv_b_proj.weight.detach().view(self.num_heads, self.d_nope + self.d_v, self.d_c)
+            self._w_uk = w[:, : self.d_nope, :].contiguous()
+            self._w_uv_t = w[:, self.d_nope :, :].transpose(1, 2).contiguous()
+            self._kv_b_fp8 = self._kv_b_scale = None
         if isinstance(self.q_a_proj, FP8BlockLinear) and isinstance(self.kv_a_proj, FP8BlockLinear):
             self._qkv_a_fp8 = torch.cat([self.q_a_proj.weight_fp8, self.kv_a_proj.weight_fp8], dim=0).contiguous()
             self._qkv_a_scale = torch.cat([self.q_a_proj.weight_scale_inv, self.kv_a_proj.weight_scale_inv], dim=0).contiguous()
@@ -208,7 +206,9 @@ class MLADSA(nn.Module):
                 attn_out = self._decode_expanded_masked(q_nope, q_rope, kv_pool, kr_pool, ctx, topk)
             else:
                 splits = 1 if ctx.attn_mode == AttnMode.ABSORBED_NOSPLIT else ctx.num_splits
-                if ctx.use_packed_bmm:
+                if self._kv_b_fp8 is not None and ctx.use_cuda_ops and self.d_nope == 128 and self.d_c == 512:
+                    q_abs = fp8_absorb_q(q_nope, self._kv_b_fp8, self._kv_b_scale)
+                elif ctx.use_packed_bmm and self._w_uk is not None:
                     q_abs = torch.bmm(q_nope.transpose(0, 1), self._w_uk).transpose(0, 1)
                 else:
                     w = self.kv_b_proj.weight.view(self.num_heads, self.d_nope + self.d_v, self.d_c)
@@ -217,7 +217,9 @@ class MLADSA(nn.Module):
                     q_abs, q_rope, kv_pool, kr_pool, ctx.block_table, topk, ctx.seq_lens,
                     self.sm_scale, num_splits=splits, block_h=ctx.block_h, reuse_workspace=ctx.reuse_workspace,
                 )
-                if ctx.use_packed_bmm:
+                if self._kv_b_fp8 is not None and ctx.use_cuda_ops and self.d_v == 128 and self.d_c == 512:
+                    attn_out = fp8_absorb_o(o_lat, self._kv_b_fp8, self._kv_b_scale)
+                elif ctx.use_packed_bmm and self._w_uv_t is not None:
                     attn_out = torch.bmm(o_lat.transpose(0, 1), self._w_uv_t).transpose(0, 1)
                 else:
                     attn_out = torch.einsum("bhc,hvc->bhv", o_lat, w[:, self.d_nope :, :])

@@ -66,7 +66,7 @@ def load_deepseek_v32_layers(
             load_lin(a, "q_b_proj", f"{p}.self_attn.q_b_proj.weight")
             load_lin(a, "kv_a_proj", f"{p}.self_attn.kv_a_proj_with_mqa.weight")
             a.kv_a_norm.weight.copy_(get(f"{p}.self_attn.kv_a_layernorm.weight").to(device))
-            a.kv_b_proj.weight.copy_(get(f"{p}.self_attn.kv_b_proj.weight").to(device))
+            load_lin(a, "kv_b_proj", f"{p}.self_attn.kv_b_proj.weight")
             load_lin(a, "o_proj", f"{p}.self_attn.o_proj.weight")
 
             load_lin(a.indexer, "wq", f"{p}.self_attn.indexer.wq_b.weight")
