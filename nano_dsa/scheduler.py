@@ -143,10 +143,19 @@ class Scheduler:
         for tier in (Tier.INTERACTIVE, Tier.BATCH):
             if tier == Tier.BATCH and self.mode != TideMode.OFF_PEAK and (self.running or prefill):
                 continue
-            cands = sorted(
-                (s for s in self.waiting if s.tier == tier),
-                key=lambda s: (self.vtc.get(s.tenant_id, 0.0), s.seq_id),
-            )
+            cands = [s for s in self.waiting if s.tier == tier]
+            if self.cfg.enable_lpm_scheduling:
+                # Strict VTC fairness across tenants; SGLang LPM (-cached_tokens) breaks ties for cache locality.
+                cands.sort(
+                    key=lambda s: (
+                        self.vtc.get(s.tenant_id, 0.0),
+                        -self.bm.estimate_new_blocks(s.token_ids, s.tenant_id)[1],
+                        s.seq_id,
+                    )
+                )
+            else:
+                cands.sort(key=lambda s: (self.vtc.get(s.tenant_id, 0.0), s.seq_id))
+            cacheable = (tier == Tier.INTERACTIVE) or (not self.cfg.scan_resistant_batch)
             for s in cands:
                 if len(prefill) >= self.cfg.max_batch_size or n_tok + len(s.token_ids) > self.cfg.max_num_batched_tokens:
                     break
@@ -157,7 +166,7 @@ class Scheduler:
                 if tier == Tier.BATCH and proj_u > self.cfg.kv_high_watermark and (self.running or prefill):
                     continue
                 self.waiting.remove(s)
-                s.block_table, s.num_cached = self.bm.allocate_seq(s.token_ids, s.tenant_id)
+                s.block_table, s.num_cached = self.bm.allocate_seq(s.token_ids, s.tenant_id, cacheable=cacheable)
                 prefill.append(s)
                 self.running.append(s)
                 n_tok += len(s.token_ids)

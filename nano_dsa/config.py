@@ -110,3 +110,7 @@ class EngineConfig:
     max_consecutive_prefills: int = 1
     vtc_prefill_weight: float = 1.0
     vtc_decode_weight: float = 2.0
+    # Hierarchical Prefix Cache (L1 HBM + L2 Pinned CPU RAM, Scan-Resistant SLRU & SGLang LPM)
+    l2_cpu_blocks: int = 0              # >0 enables L1->L2 CPU DRAM offload (Mooncake / HiCache)
+    enable_lpm_scheduling: bool = True  # SGLang-style Longest-Prefix-Match tie-breaking
+    scan_resistant_batch: bool = True   # Prevent one-shot BATCH traffic from evicting hot INTERACTIVE prefixes

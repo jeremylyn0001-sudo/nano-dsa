@@ -8,6 +8,7 @@ import torch
 from .config import EngineConfig, ModelConfig
 from .kv_cache import BlockManager, ThreeStreamKVCache
 from .model import AttnMode, DeepSeekDSAModel, ForwardContext
+from .prefix_cache import CPUPrefixStore
 from .scheduler import Scheduler, Sequence, TideMode, Tier
 
 
@@ -99,14 +100,17 @@ class NanoDSAEngine:
         self.dtype = getattr(torch, self.engine_cfg.dtype)
         self.attn_mode = attn_mode
 
+        self.kv_cache = ThreeStreamKVCache(
+            model_cfg, self.engine_cfg.num_blocks, self.engine_cfg.block_size,
+            self.device, self.dtype, self.engine_cfg.allocate_all_index_k, kv_dtype=self.engine_cfg.kv_dtype,
+        )
+        l2 = CPUPrefixStore(self.engine_cfg.l2_cpu_blocks, self.engine_cfg.tenant_isolation) if self.engine_cfg.l2_cpu_blocks > 0 else None
         self.bm = BlockManager(
             self.engine_cfg.num_blocks,
             self.engine_cfg.block_size,
             tenant_isolation=self.engine_cfg.tenant_isolation,
-        )
-        self.kv_cache = ThreeStreamKVCache(
-            model_cfg, self.engine_cfg.num_blocks, self.engine_cfg.block_size,
-            self.device, self.dtype, self.engine_cfg.allocate_all_index_k, kv_dtype=self.engine_cfg.kv_dtype,
+            l2_store=l2,
+            kv_cache=self.kv_cache,
         )
         self.model = DeepSeekDSAModel(model_cfg).to(device=self.device, dtype=self.dtype).eval()
         self.scheduler = Scheduler(self.engine_cfg, self.bm)
