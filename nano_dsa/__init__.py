@@ -6,6 +6,7 @@ from .moe_ep import MoEEPMode, PackedMoEExpertParallel
 from .prefix_cache import CPUPrefixStore
 from .router import CapacityExhaustedError, NoHealthyReplicaError, PrefixAwareRouter, Replica, ReplicaState
 from .scheduler import Scheduler, Sequence, TideMode, Tier
+from .serving import AsyncNanoDSAEngine, LoadAwareSpecHarness, prometheus_metrics
 
 __all__ = [
     "ModelConfig",
@@ -18,6 +19,9 @@ __all__ = [
     "PackedMoEExpertParallel",
     "SamplingParams",
     "NanoDSAEngine",
+    "AsyncNanoDSAEngine",
+    "LoadAwareSpecHarness",
+    "prometheus_metrics",
     "PrefixAwareRouter",
     "Replica",
     "ReplicaState",
