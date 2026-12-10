@@ -1,4 +1,4 @@
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import torch
@@ -11,110 +11,223 @@ class Block:
     block_id: int
     ref_count: int = 0
     prefix_hash: int = -1
+    tenant_id: str = "default"
     token_ids: tuple[int, ...] = field(default_factory=tuple)
 
 
 class BlockManager:
-    """Paged KV block allocator with prefix-cache reuse (nano-vllm style)."""
+    """O(1) LRU paged KV block allocator with tenant-isolated prefix caching (vLLM / Claude Code style)."""
 
-    def __init__(self, num_blocks: int, block_size: int):
+    def __init__(self, num_blocks: int, block_size: int, tenant_isolation: bool = True):
+        self.num_blocks = num_blocks
         self.block_size = block_size
+        self.tenant_isolation = tenant_isolation
         self.blocks = [Block(i) for i in range(num_blocks)]
-        self.free_ids: deque[int] = deque(range(num_blocks))
+        # OrderedDict gives O(1) LRU pop (head), O(1) MRU re-insert (tail), and O(1) cache resurrection.
+        # Unhashed blocks are pushed to head so they are recycled before evicting warm prefix blocks.
+        self.free_ids: OrderedDict[int, None] = OrderedDict((i, None) for i in range(num_blocks))
         self.used_ids: set[int] = set()
         self.hash_to_id: dict[int, int] = {}
+        self._tenant_block_refs: dict[str, dict[int, int]] = {}
+        # Telemetry counters
+        self.prefix_cache_hits: int = 0
+        self.prefix_cache_queries: int = 0
+        self.evictions: int = 0
 
-    @staticmethod
-    def _hash_block(token_ids: tuple[int, ...], prev_hash: int = -1) -> int:
+    def _hash_block(self, token_ids: tuple[int, ...], prev_hash: int = -1, tenant_id: str = "default") -> int:
         h = hashlib.blake2b(digest_size=8)
+        if self.tenant_isolation:
+            h.update(tenant_id.encode("utf-8"))
+            h.update(b"\x00")
         if prev_hash != -1:
             h.update(prev_hash.to_bytes(8, "little", signed=True))
         for t in token_ids:
             h.update(int(t).to_bytes(4, "little", signed=False))
         return int.from_bytes(h.digest(), "little", signed=True)
 
+    def prefix_key(self, token_ids: list[int] | tuple[int, ...], tenant_id: str = "default", max_blocks: int = 1) -> int:
+        """Compute rolling prefix key over up to `max_blocks` full blocks (reusable by Prefix-Aware Routers)."""
+        prev_hash = -1
+        n_full = min(len(token_ids) // self.block_size, max_blocks)
+        for i in range(n_full):
+            chunk = tuple(token_ids[i * self.block_size : (i + 1) * self.block_size])
+            prev_hash = self._hash_block(chunk, prev_hash, tenant_id)
+        return prev_hash
+
     @property
     def num_free(self) -> int:
         return len(self.free_ids)
 
-    def _alloc_one(self) -> Block:
-        bid = self.free_ids.popleft()
+    @property
+    def kv_utilization(self) -> float:
+        return len(self.used_ids) / max(self.num_blocks, 1)
+
+    @property
+    def prefix_hit_rate(self) -> float:
+        return self.prefix_cache_hits / max(self.prefix_cache_queries, 1)
+
+    def tenant_active_blocks(self, tenant_id: str) -> int:
+        """Return exact count of unique physical blocks currently pinned by `tenant_id`."""
+        return len(self._tenant_block_refs.get(tenant_id, ()))
+
+    def stats(self) -> dict[str, float | int | dict[str, int]]:
+        return {
+            "num_blocks": self.num_blocks,
+            "used_blocks": len(self.used_ids),
+            "free_blocks": len(self.free_ids),
+            "cached_blocks": len(self.hash_to_id),
+            "kv_utilization": self.kv_utilization,
+            "prefix_cache_hits": self.prefix_cache_hits,
+            "prefix_cache_queries": self.prefix_cache_queries,
+            "prefix_hit_rate": self.prefix_hit_rate,
+            "evictions": self.evictions,
+            "tenant_blocks": {t: len(refs) for t, refs in self._tenant_block_refs.items()},
+        }
+
+    def _track_tenant_inc(self, tenant_id: str, bid: int) -> None:
+        refs = self._tenant_block_refs.setdefault(tenant_id, {})
+        refs[bid] = refs.get(bid, 0) + 1
+
+    def _track_tenant_dec(self, tenant_id: str, bid: int) -> None:
+        refs = self._tenant_block_refs.get(tenant_id)
+        if not refs or bid not in refs:
+            return
+        if refs[bid] <= 1:
+            del refs[bid]
+            if not refs:
+                del self._tenant_block_refs[tenant_id]
+        else:
+            refs[bid] -= 1
+
+    def _matches_cached(self, bid: int, chunk: tuple[int, ...], tenant_id: str) -> bool:
+        blk = self.blocks[bid]
+        if blk.token_ids != chunk:
+            return False
+        return (not self.tenant_isolation) or (blk.tenant_id == tenant_id)
+
+    def _alloc_one(self, tenant_id: str = "default") -> Block:
+        bid, _ = self.free_ids.popitem(last=False)
         blk = self.blocks[bid]
         assert blk.ref_count == 0
-        if blk.prefix_hash != -1 and self.hash_to_id.get(blk.prefix_hash) == bid:
-            del self.hash_to_id[blk.prefix_hash]
-        blk.ref_count, blk.prefix_hash, blk.token_ids = 1, -1, ()
+        if blk.prefix_hash != -1:
+            self.evictions += 1
+            if self.hash_to_id.get(blk.prefix_hash) == bid:
+                del self.hash_to_id[blk.prefix_hash]
+        blk.ref_count, blk.prefix_hash, blk.tenant_id, blk.token_ids = 1, -1, tenant_id, ()
         self.used_ids.add(bid)
+        self._track_tenant_inc(tenant_id, bid)
         return blk
 
-    def _reuse_block(self, bid: int) -> Block:
+    def _reuse_block(self, bid: int, tenant_id: str = "default") -> Block:
         blk = self.blocks[bid]
         if blk.ref_count == 0:
-            self.free_ids.remove(bid)
+            self.free_ids.pop(bid)
             self.used_ids.add(bid)
         blk.ref_count += 1
+        self._track_tenant_inc(tenant_id, bid)
         return blk
 
-    def can_allocate(self, num_tokens: int) -> bool:
-        need = (num_tokens + self.block_size - 1) // self.block_size
+    def estimate_new_blocks(
+        self, token_ids: list[int] | tuple[int, ...], tenant_id: str = "default"
+    ) -> tuple[int, int]:
+        """Estimate (free_blocks_consumed, cached_tokens) without mutating pool state.
+
+        Pinned prefix hits (ref_count > 0) consume 0 free blocks; dormant hits (ref_count == 0)
+        still sit in `free_ids` and consume 1 free slot upon resurrection.
+        """
+        free_needed, cached, prev_hash, cache_miss = 0, 0, -1, False
+        seen_dormant: set[int] = set()
+        for start in range(0, len(token_ids), self.block_size):
+            chunk = tuple(token_ids[start : start + self.block_size])
+            full = len(chunk) == self.block_size
+            h = self._hash_block(chunk, prev_hash, tenant_id) if full else -1
+            bid = self.hash_to_id.get(h, -1) if (full and not cache_miss) else -1
+            if bid != -1 and self._matches_cached(bid, chunk, tenant_id):
+                cached += self.block_size
+                if self.blocks[bid].ref_count == 0 and bid not in seen_dormant:
+                    seen_dormant.add(bid)
+                    free_needed += 1
+            else:
+                cache_miss = True
+                free_needed += 1
+            prev_hash = h
+        return free_needed, cached
+
+    def can_allocate(
+        self, tokens_or_len: int | list[int] | tuple[int, ...], tenant_id: str = "default"
+    ) -> bool:
+        if isinstance(tokens_or_len, int):
+            need = (tokens_or_len + self.block_size - 1) // self.block_size
+            return self.num_free >= need
+        need, _ = self.estimate_new_blocks(tokens_or_len, tenant_id)
         return self.num_free >= need
 
-    def allocate_seq(self, token_ids: list[int]) -> tuple[list[int], int]:
+    def allocate_seq(self, token_ids: list[int], tenant_id: str = "default") -> tuple[list[int], int]:
         """Allocate blocks for a new sequence; returns (block_table, num_cached_tokens)."""
         table, prev_hash, cached, cache_miss = [], -1, 0, False
         for start in range(0, len(token_ids), self.block_size):
             chunk = tuple(token_ids[start : start + self.block_size])
             full = len(chunk) == self.block_size
-            h = self._hash_block(chunk, prev_hash) if full else -1
+            if full:
+                self.prefix_cache_queries += 1
+            h = self._hash_block(chunk, prev_hash, tenant_id) if full else -1
             bid = self.hash_to_id.get(h, -1) if (full and not cache_miss) else -1
-            if bid != -1 and self.blocks[bid].token_ids == chunk:
-                self._reuse_block(bid)
+            if bid != -1 and self._matches_cached(bid, chunk, tenant_id):
+                self._reuse_block(bid, tenant_id)
                 table.append(bid)
                 cached += self.block_size
+                self.prefix_cache_hits += 1
             else:
                 cache_miss = True
-                blk = self._alloc_one()
+                blk = self._alloc_one(tenant_id)
                 if full:
-                    blk.prefix_hash, blk.token_ids = h, chunk
+                    blk.prefix_hash, blk.tenant_id, blk.token_ids = h, tenant_id, chunk
                     self.hash_to_id[h] = blk.block_id
                 table.append(blk.block_id)
             prev_hash = h
         return table, cached
 
-    def append_slot(self, block_table: list[int], token_ids: list[int], cache_hash: bool = True) -> int:
+    def append_slot(
+        self,
+        block_table: list[int],
+        token_ids: list[int],
+        cache_hash: bool = True,
+        tenant_id: str = "default",
+    ) -> int:
         """Ensure space for the newly appended token and return its physical slot id."""
         n = len(token_ids)
         if (n - 1) % self.block_size == 0:
-            blk = self._alloc_one()
+            blk = self._alloc_one(tenant_id)
             block_table.append(blk.block_id)
         last_bid = block_table[-1]
         if cache_hash and n % self.block_size == 0:
             chunk = tuple(token_ids[-self.block_size :])
             prev_hash = self.blocks[block_table[-2]].prefix_hash if len(block_table) > 1 else -1
-            h = self._hash_block(chunk, prev_hash)
+            h = self._hash_block(chunk, prev_hash, tenant_id)
             blk = self.blocks[last_bid]
-            blk.prefix_hash, blk.token_ids = h, chunk
+            blk.prefix_hash, blk.tenant_id, blk.token_ids = h, tenant_id, chunk
             self.hash_to_id[h] = last_bid
         return last_bid * self.block_size + (n - 1) % self.block_size
 
-    def trim_seq(self, block_table: list[int], num_tokens: int) -> None:
+    def _release_block(self, bid: int, tenant_id: str = "default") -> None:
+        blk = self.blocks[bid]
+        blk.ref_count -= 1
+        self._track_tenant_dec(tenant_id, bid)
+        if blk.ref_count == 0:
+            self.used_ids.remove(bid)
+            self.free_ids[bid] = None
+            # Keep warm hashed prefix blocks at MRU tail; push unhashed blocks to LRU head.
+            self.free_ids.move_to_end(bid, last=(blk.prefix_hash != -1))
+
+    def trim_seq(self, block_table: list[int], num_tokens: int, tenant_id: str = "default") -> None:
         """Release trailing blocks beyond `num_tokens` (used after speculative rollback)."""
         need = max(1, (num_tokens + self.block_size - 1) // self.block_size)
         while len(block_table) > need:
-            bid = block_table.pop()
-            blk = self.blocks[bid]
-            blk.ref_count -= 1
-            if blk.ref_count == 0:
-                self.used_ids.remove(bid)
-                self.free_ids.append(bid)
+            self._release_block(block_table.pop(), tenant_id)
 
-    def free_seq(self, block_table: list[int]) -> None:
+    def free_seq(self, block_table: list[int], tenant_id: str = "default") -> None:
         for bid in reversed(block_table):
-            blk = self.blocks[bid]
-            blk.ref_count -= 1
-            if blk.ref_count == 0:
-                self.used_ids.remove(bid)
-                self.free_ids.append(bid)
+            self._release_block(bid, tenant_id)
         block_table.clear()
 
 

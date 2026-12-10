@@ -22,6 +22,7 @@ class Sequence:
     seq_id: int
     token_ids: list[int]
     sampling: SamplingParams
+    tenant_id: str = "default"
     block_table: list[int] = field(default_factory=list)
     num_cached: int = 0
     num_prompt: int = 0
@@ -52,10 +53,10 @@ class Scheduler:
         prefill, n_tok = [], 0
         while self.waiting and len(prefill) < self.cfg.max_batch_size:
             s = self.waiting[0]
-            if n_tok + len(s.token_ids) > self.cfg.max_num_batched_tokens or not self.bm.can_allocate(len(s.token_ids)):
+            if n_tok + len(s.token_ids) > self.cfg.max_num_batched_tokens or not self.bm.can_allocate(s.token_ids, s.tenant_id):
                 break
             self.waiting.popleft()
-            s.block_table, s.num_cached = self.bm.allocate_seq(s.token_ids)
+            s.block_table, s.num_cached = self.bm.allocate_seq(s.token_ids, s.tenant_id)
             prefill.append(s)
             self.running.append(s)
             n_tok += len(s.token_ids)
@@ -67,7 +68,7 @@ class Scheduler:
             s = self.running.pop(0)
             while (len(s.token_ids) - 1) % self.bm.block_size == 0 and self.bm.num_free == 0:
                 victim = self.running.pop() if self.running else s
-                self.bm.free_seq(victim.block_table)
+                self.bm.free_seq(victim.block_table, victim.tenant_id)
                 self.waiting.appendleft(victim)
                 if victim is s:
                     s = None
@@ -159,7 +160,11 @@ class NanoDSAEngine:
         self.dtype = getattr(torch, self.engine_cfg.dtype)
         self.attn_mode = attn_mode
 
-        self.bm = BlockManager(self.engine_cfg.num_blocks, self.engine_cfg.block_size)
+        self.bm = BlockManager(
+            self.engine_cfg.num_blocks,
+            self.engine_cfg.block_size,
+            tenant_isolation=self.engine_cfg.tenant_isolation,
+        )
         self.kv_cache = ThreeStreamKVCache(
             model_cfg, self.engine_cfg.num_blocks, self.engine_cfg.block_size,
             self.device, self.dtype, self.engine_cfg.allocate_all_index_k, kv_dtype=self.engine_cfg.kv_dtype,
@@ -169,8 +174,10 @@ class NanoDSAEngine:
         self.graph_runner = BucketedCUDAGraphRunner(self.model, self.kv_cache, self.engine_cfg) if (self.engine_cfg.use_cuda_graph and self.device.type == "cuda") else None
         self._next_id = 0
 
-    def add_request(self, prompt_ids: list[int], sampling: SamplingParams | None = None) -> Sequence:
-        seq = Sequence(self._next_id, list(prompt_ids), sampling or SamplingParams())
+    def add_request(
+        self, prompt_ids: list[int], sampling: SamplingParams | None = None, tenant_id: str = "default"
+    ) -> Sequence:
+        seq = Sequence(self._next_id, list(prompt_ids), sampling or SamplingParams(), tenant_id=tenant_id)
         self._next_id += 1
         self.scheduler.add(seq)
         return seq
@@ -208,7 +215,7 @@ class NanoDSAEngine:
             )
             logits = self.model(torch.tensor(inp, dtype=torch.long, device=self.device), ctx)[torch.tensor([c - 1 for c in cu[1:]], device=self.device)]
         else:
-            slots_l = [self.bm.append_slot(s.block_table, s.token_ids) for s in seqs]
+            slots_l = [self.bm.append_slot(s.block_table, s.token_ids, tenant_id=s.tenant_id) for s in seqs]
             all_greedy = all(s.sampling.temperature <= 0 for s in seqs)
             if self.graph_runner and all_greedy:
                 next_toks = self.graph_runner.run_greedy(seqs, slots_l, max_l, self.attn_mode, self.device)
@@ -235,12 +242,22 @@ class NanoDSAEngine:
             s.token_ids.append(tok)
             if s.is_finished:
                 self.scheduler.running.remove(s)
-                self.bm.free_seq(s.block_table)
+                self.bm.free_seq(s.block_table, s.tenant_id)
                 finished.append(s)
         return finished
 
-    def generate(self, prompts: list[list[int]], sampling: SamplingParams | None = None) -> list[list[int]]:
-        seqs = [self.add_request(p, sampling) for p in prompts]
+    def generate(
+        self,
+        prompts: list[list[int]],
+        sampling: SamplingParams | None = None,
+        tenant_ids: list[str] | None = None,
+    ) -> list[list[int]]:
+        if tenant_ids is not None and len(tenant_ids) != len(prompts):
+            raise ValueError("tenant_ids length must match prompts length")
+        seqs = [
+            self.add_request(p, sampling, tenant_id=(tenant_ids[i] if tenant_ids is not None else "default"))
+            for i, p in enumerate(prompts)
+        ]
         while self.scheduler.has_unfinished():
             self.step()
         return [s.token_ids for s in seqs]
@@ -253,12 +270,13 @@ class NanoDSAEngine:
         max_tokens: int = 32,
         num_spec: int = 3,
         eos_token_id: int | None = None,
+        tenant_id: str = "default",
     ) -> tuple[list[int], dict[str, float]]:
         """Lossless greedy MTP / Speculative Decoding using single-pass multi-token verification (M=K+1)."""
         bs = self.bm.block_size
-        s = Sequence(self._next_id, list(prompt_ids), SamplingParams(max_tokens=max_tokens, eos_token_id=eos_token_id))
+        s = Sequence(self._next_id, list(prompt_ids), SamplingParams(max_tokens=max_tokens, eos_token_id=eos_token_id), tenant_id=tenant_id)
         self._next_id += 1
-        s.block_table, s.num_cached = self.bm.allocate_seq(s.token_ids)
+        s.block_table, s.num_cached = self.bm.allocate_seq(s.token_ids, tenant_id)
 
         # 1. Prefill prompt (skipping cached prefix)
         skip = min(s.num_cached, len(s.token_ids) - 1)
@@ -277,10 +295,10 @@ class NanoDSAEngine:
             k = len(drafts)
             base_len = len(s.token_ids)  # last accepted token sits at base_len - 1 (KV not written yet)
             q_toks = [s.token_ids[-1]] + drafts
-            q_slots = [self.bm.append_slot(s.block_table, s.token_ids, cache_hash=False)]
+            q_slots = [self.bm.append_slot(s.block_table, s.token_ids, cache_hash=False, tenant_id=tenant_id)]
             for d in drafts:
                 s.token_ids.append(d)
-                q_slots.append(self.bm.append_slot(s.block_table, s.token_ids, cache_hash=False))
+                q_slots.append(self.bm.append_slot(s.block_table, s.token_ids, cache_hash=False, tenant_id=tenant_id))
             q_pos = torch.arange(base_len - 1, base_len + k, dtype=torch.long, device=self.device)
             bt = torch.tensor([s.block_table], dtype=torch.int32, device=self.device)
             ctx = ForwardContext(True, q_pos, torch.tensor(q_slots, dtype=torch.int32, device=self.device), bt, torch.tensor([base_len + k], dtype=torch.int32, device=self.device), base_len + k, self.kv_cache, [0, k + 1], self.attn_mode)
@@ -301,11 +319,11 @@ class NanoDSAEngine:
             else:
                 if not s.is_finished:
                     s.token_ids.append(preds[k])
-            self.bm.trim_seq(s.block_table, len(s.token_ids) - 1)
+            self.bm.trim_seq(s.block_table, len(s.token_ids) - 1, tenant_id=tenant_id)
             steps += 1
             accepted += n_acc
             drafted += k
 
         out = list(s.token_ids)
-        self.bm.free_seq(s.block_table)
+        self.bm.free_seq(s.block_table, tenant_id=tenant_id)
         return out, {"steps": steps, "drafted": drafted, "accepted": accepted, "accept_rate": accepted / max(drafted, 1), "toks_per_step": (len(out) - s.num_prompt - 1) / max(steps, 1)}
