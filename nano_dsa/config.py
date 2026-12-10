@@ -93,3 +93,4 @@ class EngineConfig:
     kv_dtype: str = "auto"              # "auto" (model dtype) or "fp8" (E4M3 kv_latent & index_k)
     prefill_chunk_size: int = 512
     allocate_all_index_k: bool = False
+    tenant_isolation: bool = True       # Isolate Prefix Cache per tenant_id (Claude Code / Codex style)
