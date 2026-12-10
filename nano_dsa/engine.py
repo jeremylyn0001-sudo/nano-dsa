@@ -1,13 +1,14 @@
-"""Minimal nano-vllm style inference engine: Continuous Batching, Prefix-Cache Skip, GPU-Sampling CUDA Graph & Speculative Verification."""
+"""Minimal nano-vllm style inference engine: Continuous Batching, Prefix-Cache Skip, Tidal-VTC & Speculative Verification."""
 
-from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+import time
 from typing import Callable
 import torch
 
 from .config import EngineConfig, ModelConfig
 from .kv_cache import BlockManager, ThreeStreamKVCache
 from .model import AttnMode, DeepSeekDSAModel, ForwardContext
+from .scheduler import Scheduler, Sequence, TideMode, Tier
 
 
 @dataclass
@@ -15,68 +16,6 @@ class SamplingParams:
     max_tokens: int = 32
     temperature: float = 0.0
     eos_token_id: int | None = None
-
-
-@dataclass
-class Sequence:
-    seq_id: int
-    token_ids: list[int]
-    sampling: SamplingParams
-    tenant_id: str = "default"
-    block_table: list[int] = field(default_factory=list)
-    num_cached: int = 0
-    num_prompt: int = 0
-
-    def __post_init__(self):
-        self.num_prompt = len(self.token_ids)
-
-    @property
-    def is_finished(self) -> bool:
-        if len(self.token_ids) - self.num_prompt >= self.sampling.max_tokens:
-            return True
-        return self.sampling.eos_token_id is not None and self.token_ids[-1] == self.sampling.eos_token_id
-
-
-class Scheduler:
-    def __init__(self, cfg: EngineConfig, bm: BlockManager):
-        self.cfg, self.bm = cfg, bm
-        self.waiting: deque[Sequence] = deque()
-        self.running: list[Sequence] = []
-
-    def add(self, seq: Sequence) -> None:
-        self.waiting.append(seq)
-
-    def has_unfinished(self) -> bool:
-        return bool(self.waiting or self.running)
-
-    def schedule(self) -> tuple[list[Sequence], bool]:
-        prefill, n_tok = [], 0
-        while self.waiting and len(prefill) < self.cfg.max_batch_size:
-            s = self.waiting[0]
-            if n_tok + len(s.token_ids) > self.cfg.max_num_batched_tokens or not self.bm.can_allocate(s.token_ids, s.tenant_id):
-                break
-            self.waiting.popleft()
-            s.block_table, s.num_cached = self.bm.allocate_seq(s.token_ids, s.tenant_id)
-            prefill.append(s)
-            self.running.append(s)
-            n_tok += len(s.token_ids)
-        if prefill:
-            return prefill, True
-
-        decode = []
-        while self.running and len(decode) < self.cfg.max_batch_size:
-            s = self.running.pop(0)
-            while (len(s.token_ids) - 1) % self.bm.block_size == 0 and self.bm.num_free == 0:
-                victim = self.running.pop() if self.running else s
-                self.bm.free_seq(victim.block_table, victim.tenant_id)
-                self.waiting.appendleft(victim)
-                if victim is s:
-                    s = None
-                    break
-            if s is not None:
-                decode.append(s)
-        self.running = decode + self.running
-        return decode, False
 
 
 class BucketedCUDAGraphRunner:
@@ -175,12 +114,19 @@ class NanoDSAEngine:
         self._next_id = 0
 
     def add_request(
-        self, prompt_ids: list[int], sampling: SamplingParams | None = None, tenant_id: str = "default"
-    ) -> Sequence:
-        seq = Sequence(self._next_id, list(prompt_ids), sampling or SamplingParams(), tenant_id=tenant_id)
+        self,
+        prompt_ids: list[int],
+        sampling: SamplingParams | None = None,
+        tenant_id: str = "default",
+        tier: Tier = Tier.INTERACTIVE,
+        weight: float = 1.0,
+    ) -> Sequence | None:
+        seq = Sequence(self._next_id, list(prompt_ids), sampling or SamplingParams(), tenant_id=tenant_id, tier=tier, weight=weight)
         self._next_id += 1
-        self.scheduler.add(seq)
-        return seq
+        return seq if self.scheduler.add(seq) else None
+
+    def abort_request(self, seq_id: int) -> bool:
+        return self.scheduler.abort(seq_id)
 
     def _pad_bt(self, seqs: list[Sequence]) -> torch.Tensor:
         mb = max(len(s.block_table) for s in seqs)
@@ -231,7 +177,7 @@ class NanoDSAEngine:
                 slots = torch.tensor(slots_l, dtype=torch.int32, device=self.device)
                 logits = self.model(inp, ForwardContext(False, pos, slots, bt, seq_lens, max_l, self.kv_cache, attn_mode=self.attn_mode))
 
-        finished = []
+        finished, now = [], time.perf_counter()
         for i, s in enumerate(seqs):
             if next_toks is not None:
                 tok = int(next_toks[i])
@@ -240,6 +186,13 @@ class NanoDSAEngine:
             else:
                 tok = int(torch.multinomial(torch.softmax(logits[i].float() / s.sampling.temperature, -1), 1).item())
             s.token_ids.append(tok)
+            if s.first_token_ts == 0.0:
+                s.first_token_ts = now
+            s.token_ts.append(now)
+            if is_prefill:
+                self.scheduler.charge_prefill(s, len(s.token_ids) - 1 - s.num_cached)
+            else:
+                self.scheduler.charge_decode(s)
             if s.is_finished:
                 self.scheduler.running.remove(s)
                 self.bm.free_seq(s.block_table, s.tenant_id)
