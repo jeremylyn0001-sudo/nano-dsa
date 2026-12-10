@@ -191,13 +191,14 @@ class Scheduler:
             return prefill, True
 
         self._consec_prefills = 0
-        decode = []
+        decode, reserved = [], 0
         # Serve INTERACTIVE decode before BATCH when batch size is saturated.
         if self.cfg.scheduling_policy == "tidal_vtc":
             self.running.sort(key=lambda s: (0 if s.tier == Tier.INTERACTIVE else 1, self.vtc.get(s.tenant_id, 0.0)))
         while self.running and len(decode) < self.cfg.max_batch_size:
             s = self.running.pop(0)
-            while (len(s.token_ids) - 1) % self.bm.block_size == 0 and self.bm.num_free == 0:
+            needs_blk = (len(s.token_ids) - 1) % self.bm.block_size == 0
+            while needs_blk and self.bm.num_free <= reserved:
                 victim = self._pick_victim(s)
                 victim.preemptions += 1
                 victim.recomputed_tokens += len(victim.token_ids)
@@ -209,6 +210,8 @@ class Scheduler:
                     s = None
                     break
             if s is not None:
+                if needs_blk:
+                    reserved += 1
                 decode.append(s)
         self.running = decode + self.running
         return decode, False

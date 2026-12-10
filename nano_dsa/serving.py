@@ -14,12 +14,16 @@ from .router import PrefixAwareRouter
 from .scheduler import Sequence, TideMode, Tier
 
 
+class OverloadRejectedError(RuntimeError):
+    """Raised when scheduler early-rejects a request under OVERLOAD backpressure."""
+
+
 class AsyncNanoDSAEngine:
     """Async streaming wrapper over NanoDSAEngine with immediate KV reclamation on cancel/timeout."""
 
     def __init__(self, engine: NanoDSAEngine):
         self.engine = engine
-        self._queues: dict[int, asyncio.Queue[int | None]] = {}
+        self._queues: dict[int, asyncio.Queue[int | Exception | None]] = {}
         self._emitted: dict[int, int] = {}
         self._loop_task: asyncio.Task | None = None
         self._wakeup = asyncio.Event()
@@ -31,27 +35,33 @@ class AsyncNanoDSAEngine:
             self._loop_task = asyncio.create_task(self._run_loop())
 
     async def _run_loop(self) -> None:
-        while self._queues or self.engine.scheduler.has_unfinished():
-            if not self.engine.scheduler.has_unfinished():
-                self._wakeup.clear()
-                await self._wakeup.wait()
-                continue
-            finished = self.engine.step()
-            # Push newly generated tokens for all active & just-finished sequences
-            for s in list(self.engine.scheduler.running) + finished:
-                q = self._queues.get(s.seq_id)
-                if q is None:
+        try:
+            while self._queues or self.engine.scheduler.has_unfinished():
+                if not self.engine.scheduler.has_unfinished():
+                    self._wakeup.clear()
+                    await self._wakeup.wait()
                     continue
-                prev = self._emitted.get(s.seq_id, s.num_prompt)
-                for tok in s.token_ids[prev:]:
-                    q.put_nowait(tok)
-                self._emitted[s.seq_id] = len(s.token_ids)
-            for s in finished:
-                q = self._queues.pop(s.seq_id, None)
-                self._emitted.pop(s.seq_id, None)
-                if q is not None:
-                    q.put_nowait(None)
-            await asyncio.sleep(0)
+                finished = self.engine.step()
+                # Push newly generated tokens for all active & just-finished sequences
+                for s in list(self.engine.scheduler.running) + finished:
+                    q = self._queues.get(s.seq_id)
+                    if q is None:
+                        continue
+                    prev = self._emitted.get(s.seq_id, s.num_prompt)
+                    for tok in s.token_ids[prev:]:
+                        q.put_nowait(tok)
+                    self._emitted[s.seq_id] = len(s.token_ids)
+                for s in finished:
+                    q = self._queues.pop(s.seq_id, None)
+                    self._emitted.pop(s.seq_id, None)
+                    if q is not None:
+                        q.put_nowait(None)
+                await asyncio.sleep(0)
+        except Exception as exc:
+            for q in list(self._queues.values()):
+                q.put_nowait(exc)
+            self._queues.clear()
+            self._emitted.clear()
 
     async def stream_generate(
         self,
@@ -64,8 +74,8 @@ class AsyncNanoDSAEngine:
         """Yield generated token IDs as they arrive; cancel/timeout immediately frees KV blocks."""
         seq = self.engine.add_request(prompt_ids, sampling, tenant_id=tenant_id, tier=tier)
         if seq is None:
-            raise RuntimeError("Request rejected under overload")
-        q: asyncio.Queue[int | None] = asyncio.Queue()
+            raise OverloadRejectedError("Request rejected under overload")
+        q: asyncio.Queue[int | Exception | None] = asyncio.Queue()
         self._queues[seq.seq_id] = q
         self._emitted[seq.seq_id] = seq.num_prompt
         self._ensure_loop()
@@ -74,11 +84,13 @@ class AsyncNanoDSAEngine:
         done = False
         try:
             while True:
-                tok = await (asyncio.wait_for(q.get(), timeout=timeout_s) if timeout_s is not None else q.get())
-                if tok is None:
+                item = await (asyncio.wait_for(q.get(), timeout=timeout_s) if timeout_s is not None else q.get())
+                if item is None:
                     done = True
                     return
-                yield tok
+                if isinstance(item, Exception):
+                    raise item
+                yield item
         except asyncio.TimeoutError:
             self.aborted_timeouts += 1
             raise

@@ -125,3 +125,23 @@ def test_anti_starvation_overload_rejection_and_abort():
     assert eng.abort_request(s1.seq_id) and eng.abort_request(s2.seq_id) and eng.abort_request(s3.seq_id)
     assert not eng.scheduler.has_unfinished()
     assert eng.bm.num_free == ecfg.num_blocks
+
+
+def test_decode_same_step_block_boundary_never_overcommits():
+    """Regression: 2 running sequences crossing block boundary with only 1 free block must preempt 1 safely."""
+    bm = BlockManager(num_blocks=3, block_size=4)
+    cfg = EngineConfig(block_size=4, num_blocks=3, max_batch_size=4, scheduling_policy="fcfs")
+    sch = Scheduler(cfg, bm)
+    s1 = _seq(0, [1, 2, 3, 4], tenant="t1")
+    s2 = _seq(1, [5, 6, 7, 8], tenant="t2")
+    sch.add(s1); sch.add(s2)
+    sch.schedule()  # allocates 2 blocks -> 1 free block left
+    assert bm.num_free == 1
+    # Both sequences append 1 token -> both now sit at len=5 ((5-1)%4 == 0) needing 1 new block EACH (2 > 1)!
+    s1.token_ids.append(9); s2.token_ids.append(10)
+    decode, is_pre = sch.schedule()
+    assert not is_pre and len(decode) == 1 and sch.preemptions == 1
+    # Appending slot for the surviving sequence must succeed with 0 KeyError!
+    bm.append_slot(decode[0].block_table, decode[0].token_ids, tenant_id=decode[0].tenant_id)
+    bm.free_seq(decode[0].block_table, decode[0].tenant_id)
+    assert bm.num_free == 3

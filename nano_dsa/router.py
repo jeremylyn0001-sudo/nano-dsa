@@ -127,7 +127,7 @@ class PrefixAwareRouter:
             try:
                 seq = rep.engine.add_request(prompt_ids, sampling, tenant_id=tenant_id, tier=tier)
                 if seq is None:
-                    raise RuntimeError(f"Replica {rep.replica_id} rejected request under overload")
+                    raise CapacityExhaustedError(f"Replica {rep.replica_id} rejected request under overload")
                 while rep.engine.scheduler.has_unfinished():
                     rep.engine.step()
                 rep.consecutive_failures = 0
@@ -135,6 +135,10 @@ class PrefixAwareRouter:
                     rep.state = ReplicaState.HEALTHY
                 self.routed += 1
                 return rep, seq
+            except CapacityExhaustedError:
+                # Overload backpressure is NOT a replica crash: try another healthy replica without marking DEAD.
+                tried.add(rep.replica_id)
+                self.spillovers += 1
             except Exception:
                 tried.add(rep.replica_id)
                 rep.consecutive_failures += 1
