@@ -70,6 +70,13 @@ class ModelConfig:
         )
 
     @classmethod
+    def deepseek_v32_serving(cls, num_layers: int = 4) -> "ModelConfig":
+        """3 Dense + 1 MoE V3.2-width preset (~13.2 GB BF16) sized for single-GPU 32GB multi-tenant serving."""
+        cfg = cls.deepseek_v32(num_layers=num_layers)
+        cfg.num_routed_experts = 64
+        return cfg
+
+    @classmethod
     def tiny(cls) -> "ModelConfig":
         """Compact preset for fast CPU unit tests."""
         return cls(
@@ -94,3 +101,12 @@ class EngineConfig:
     prefill_chunk_size: int = 512
     allocate_all_index_k: bool = False
     tenant_isolation: bool = True       # Isolate Prefix Cache per tenant_id (Claude Code / Codex style)
+    # Multi-tenant VTC + Peak/Off-Peak Tidal scheduling (OSDI '24 VTC & Sarathi-Serve / DeepSeek Tide)
+    scheduling_policy: str = "tidal_vtc"  # "fcfs" or "tidal_vtc"
+    kv_low_watermark: float = 0.70
+    kv_high_watermark: float = 0.85
+    kv_overload_watermark: float = 0.95
+    max_waiting: int = 256
+    max_consecutive_prefills: int = 1
+    vtc_prefill_weight: float = 1.0
+    vtc_decode_weight: float = 2.0
