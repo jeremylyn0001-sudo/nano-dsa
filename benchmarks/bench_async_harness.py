@@ -60,7 +60,8 @@ def main():
     sync = torch.cuda.synchronize if a.device == "cuda" else (lambda: None)
     cfg = ModelConfig.deepseek_v32_serving(num_layers=4) if a.preset == "v32_serving" else ModelConfig.tiny()
     dtype = "bfloat16" if (a.device == "cuda" and a.preset == "v32_serving") else ("float16" if a.device == "cuda" else "float32")
-    ecfg = EngineConfig(block_size=16, num_blocks=256, max_batch_size=8, max_num_batched_tokens=4096, use_cuda_graph=False, dtype=dtype)
+    num_blocks = max(512, 10 * ((a.prompt_len + a.max_tokens + 15) // 16))
+    ecfg = EngineConfig(block_size=16, num_blocks=num_blocks, max_batch_size=8, max_num_batched_tokens=max(4096, 8 * a.prompt_len), use_cuda_graph=False, dtype=dtype)
     eng = NanoDSAEngine(cfg, ecfg, device=a.device, attn_mode=AttnMode.ABSORBED_SPLITK)
     eng.generate([[1, 2, 3, 4]], SamplingParams(max_tokens=2))
 
