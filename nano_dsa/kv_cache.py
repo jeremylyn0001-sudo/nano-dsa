@@ -1,9 +1,11 @@
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
+import time
 import torch
 
 from .config import ModelConfig
+from .prefix_cache import CPUPrefixStore
 
 
 @dataclass
@@ -13,24 +15,37 @@ class Block:
     prefix_hash: int = -1
     tenant_id: str = "default"
     token_ids: tuple[int, ...] = field(default_factory=tuple)
+    hit_count: int = 0
+    pin_until: float = 0.0
+    cacheable: bool = True
 
 
 class BlockManager:
-    """O(1) LRU paged KV block allocator with tenant-isolated prefix caching (vLLM / Claude Code style)."""
+    """O(1) LRU paged KV block allocator with tenant-isolated L1+L2 prefix cache & TTL pinning."""
 
-    def __init__(self, num_blocks: int, block_size: int, tenant_isolation: bool = True):
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int,
+        tenant_isolation: bool = True,
+        l2_store: CPUPrefixStore | None = None,
+        kv_cache: "ThreeStreamKVCache | None" = None,
+    ):
         self.num_blocks = num_blocks
         self.block_size = block_size
         self.tenant_isolation = tenant_isolation
+        self.l2 = l2_store
+        self.kv_cache = kv_cache
         self.blocks = [Block(i) for i in range(num_blocks)]
         # OrderedDict gives O(1) LRU pop (head), O(1) MRU re-insert (tail), and O(1) cache resurrection.
-        # Unhashed blocks are pushed to head so they are recycled before evicting warm prefix blocks.
+        # Unhashed / scan-resistant blocks are pushed to head so hot prefix blocks survive scans.
         self.free_ids: OrderedDict[int, None] = OrderedDict((i, None) for i in range(num_blocks))
         self.used_ids: set[int] = set()
         self.hash_to_id: dict[int, int] = {}
         self._tenant_block_refs: dict[str, dict[int, int]] = {}
         # Telemetry counters
         self.prefix_cache_hits: int = 0
+        self.l2_cache_hits: int = 0
         self.prefix_cache_queries: int = 0
         self.evictions: int = 0
 
@@ -64,25 +79,46 @@ class BlockManager:
 
     @property
     def prefix_hit_rate(self) -> float:
-        return self.prefix_cache_hits / max(self.prefix_cache_queries, 1)
+        return (self.prefix_cache_hits + self.l2_cache_hits) / max(self.prefix_cache_queries, 1)
+
+    def pin_prefix(self, token_ids: list[int] | tuple[int, ...], tenant_id: str = "default", ttl_s: float = 300.0) -> int:
+        """Pin cached prefix blocks against eviction until `now + ttl_s` (Claude Code / Anthropic TTL style)."""
+        deadline, prev_hash, pinned = time.perf_counter() + ttl_s, -1, 0
+        for start in range(0, len(token_ids) - self.block_size + 1, self.block_size):
+            chunk = tuple(token_ids[start : start + self.block_size])
+            h = self._hash_block(chunk, prev_hash, tenant_id)
+            bid = self.hash_to_id.get(h, -1)
+            if bid == -1 or not self._matches_cached(bid, chunk, tenant_id):
+                break
+            self.blocks[bid].pin_until = max(self.blocks[bid].pin_until, deadline)
+            if bid in self.free_ids:
+                self.free_ids.move_to_end(bid, last=True)
+            pinned += 1
+            prev_hash = h
+        return pinned
 
     def tenant_active_blocks(self, tenant_id: str) -> int:
         """Return exact count of unique physical blocks currently pinned by `tenant_id`."""
         return len(self._tenant_block_refs.get(tenant_id, ()))
 
     def stats(self) -> dict[str, float | int | dict[str, int]]:
-        return {
+        st: dict[str, float | int | dict[str, int]] = {
             "num_blocks": self.num_blocks,
             "used_blocks": len(self.used_ids),
             "free_blocks": len(self.free_ids),
             "cached_blocks": len(self.hash_to_id),
             "kv_utilization": self.kv_utilization,
             "prefix_cache_hits": self.prefix_cache_hits,
+            "l2_cache_hits": self.l2_cache_hits,
             "prefix_cache_queries": self.prefix_cache_queries,
+            "l1_hit_rate": self.prefix_cache_hits / max(self.prefix_cache_queries, 1),
             "prefix_hit_rate": self.prefix_hit_rate,
             "evictions": self.evictions,
             "tenant_blocks": {t: len(refs) for t, refs in self._tenant_block_refs.items()},
         }
+        if self.l2 is not None:
+            st.update(self.l2.stats())
+        return st
 
     def _track_tenant_inc(self, tenant_id: str, bid: int) -> None:
         refs = self._tenant_block_refs.setdefault(tenant_id, {})
@@ -105,15 +141,27 @@ class BlockManager:
             return False
         return (not self.tenant_isolation) or (blk.tenant_id == tenant_id)
 
-    def _alloc_one(self, tenant_id: str = "default") -> Block:
+    def _pop_evictable_free(self) -> int:
+        now = time.perf_counter()
+        for bid in self.free_ids:
+            if self.blocks[bid].pin_until <= now:
+                self.free_ids.pop(bid)
+                return bid
         bid, _ = self.free_ids.popitem(last=False)
+        return bid
+
+    def _alloc_one(self, tenant_id: str = "default", cacheable: bool = True) -> Block:
+        bid = self._pop_evictable_free()
         blk = self.blocks[bid]
         assert blk.ref_count == 0
         if blk.prefix_hash != -1:
             self.evictions += 1
+            if self.l2 is not None and self.kv_cache is not None and blk.cacheable:
+                self.l2.offload(blk.prefix_hash, blk.tenant_id, blk.token_ids, bid, self.kv_cache)
             if self.hash_to_id.get(blk.prefix_hash) == bid:
                 del self.hash_to_id[blk.prefix_hash]
         blk.ref_count, blk.prefix_hash, blk.tenant_id, blk.token_ids = 1, -1, tenant_id, ()
+        blk.hit_count, blk.pin_until, blk.cacheable = 0, 0.0, cacheable
         self.used_ids.add(bid)
         self._track_tenant_inc(tenant_id, bid)
         return blk
@@ -124,17 +172,14 @@ class BlockManager:
             self.free_ids.pop(bid)
             self.used_ids.add(bid)
         blk.ref_count += 1
+        blk.hit_count += 1
         self._track_tenant_inc(tenant_id, bid)
         return blk
 
     def estimate_new_blocks(
         self, token_ids: list[int] | tuple[int, ...], tenant_id: str = "default"
     ) -> tuple[int, int]:
-        """Estimate (free_blocks_consumed, cached_tokens) without mutating pool state.
-
-        Pinned prefix hits (ref_count > 0) consume 0 free blocks; dormant hits (ref_count == 0)
-        still sit in `free_ids` and consume 1 free slot upon resurrection.
-        """
+        """Estimate (free_blocks_consumed, cached_tokens) across L1 HBM and L2 CPU without mutating state."""
         free_needed, cached, prev_hash, cache_miss = 0, 0, -1, False
         seen_dormant: set[int] = set()
         for start in range(0, len(token_ids), self.block_size):
@@ -147,6 +192,9 @@ class BlockManager:
                 if self.blocks[bid].ref_count == 0 and bid not in seen_dormant:
                     seen_dormant.add(bid)
                     free_needed += 1
+            elif full and not cache_miss and self.l2 is not None and self.l2.has(h, chunk, tenant_id):
+                cached += self.block_size
+                free_needed += 1  # L2 reload occupies 1 free L1 GPU block
             else:
                 cache_miss = True
                 free_needed += 1
@@ -162,8 +210,10 @@ class BlockManager:
         need, _ = self.estimate_new_blocks(tokens_or_len, tenant_id)
         return self.num_free >= need
 
-    def allocate_seq(self, token_ids: list[int], tenant_id: str = "default") -> tuple[list[int], int]:
-        """Allocate blocks for a new sequence; returns (block_table, num_cached_tokens)."""
+    def allocate_seq(
+        self, token_ids: list[int], tenant_id: str = "default", cacheable: bool = True
+    ) -> tuple[list[int], int]:
+        """Allocate blocks for a new sequence (L1 HBM -> L2 CPU DMA reload -> Cold); returns (table, cached_toks)."""
         table, prev_hash, cached, cache_miss = [], -1, 0, False
         for start in range(0, len(token_ids), self.block_size):
             chunk = tuple(token_ids[start : start + self.block_size])
@@ -177,10 +227,18 @@ class BlockManager:
                 table.append(bid)
                 cached += self.block_size
                 self.prefix_cache_hits += 1
+            elif full and not cache_miss and self.l2 is not None and self.kv_cache is not None and self.l2.has(h, chunk, tenant_id):
+                blk = self._alloc_one(tenant_id, cacheable=True)
+                self.l2.load_into(h, blk.block_id, self.kv_cache)
+                blk.prefix_hash, blk.tenant_id, blk.token_ids, blk.hit_count = h, tenant_id, chunk, 1
+                self.hash_to_id[h] = blk.block_id
+                table.append(blk.block_id)
+                cached += self.block_size
+                self.l2_cache_hits += 1
             else:
                 cache_miss = True
-                blk = self._alloc_one(tenant_id)
-                if full:
+                blk = self._alloc_one(tenant_id, cacheable=cacheable)
+                if full and cacheable:
                     blk.prefix_hash, blk.tenant_id, blk.token_ids = h, tenant_id, chunk
                     self.hash_to_id[h] = blk.block_id
                 table.append(blk.block_id)
@@ -216,8 +274,9 @@ class BlockManager:
         if blk.ref_count == 0:
             self.used_ids.remove(bid)
             self.free_ids[bid] = None
-            # Keep warm hashed prefix blocks at MRU tail; push unhashed blocks to LRU head.
-            self.free_ids.move_to_end(bid, last=(blk.prefix_hash != -1))
+            # Keep warm cacheable prefix blocks at MRU tail; push unhashed or scan-only blocks to LRU head.
+            keep_warm = blk.prefix_hash != -1 and blk.cacheable
+            self.free_ids.move_to_end(bid, last=keep_warm)
 
     def trim_seq(self, block_table: list[int], num_tokens: int, tenant_id: str = "default") -> None:
         """Release trailing blocks beyond `num_tokens` (used after speculative rollback)."""
