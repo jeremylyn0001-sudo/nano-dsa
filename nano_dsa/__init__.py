@@ -4,6 +4,7 @@ from .kv_cache import BlockManager, ThreeStreamKVCache
 from .model import DeepSeekDSAModel
 from .moe_ep import MoEEPMode, PackedMoEExpertParallel
 from .prefix_cache import CPUPrefixStore
+from .router import CapacityExhaustedError, NoHealthyReplicaError, PrefixAwareRouter, Replica, ReplicaState
 from .scheduler import Scheduler, Sequence, TideMode, Tier
 
 __all__ = [
@@ -17,6 +18,11 @@ __all__ = [
     "PackedMoEExpertParallel",
     "SamplingParams",
     "NanoDSAEngine",
+    "PrefixAwareRouter",
+    "Replica",
+    "ReplicaState",
+    "NoHealthyReplicaError",
+    "CapacityExhaustedError",
     "Scheduler",
     "Sequence",
     "Tier",
