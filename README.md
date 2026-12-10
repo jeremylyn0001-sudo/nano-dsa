@@ -1,12 +1,24 @@
 # nano-dsa
 
-面向 **DeepSeek-V3.2 稀疏注意力（DSA）** 与 **MoE 专家并行（EP）** 的极简、高性能推理引擎（`nano-vllm` 风格，核心引擎仅 **~1,690 行**，无外部推理框架封装）。
+面向 **DeepSeek-V3.2 稀疏注意力（DSA）**、**MoE 专家并行（EP）** 与 **多租户高并发 MaaS 推理服务** 的极简、高性能推理引擎（`nano-vllm` 风格，无外部推理框架封装）。
 
-所有核心算子与系统优化均在 **RTX 4090 D** 上加载 **真实 `deepseek-ai/DeepSeek-V3.2`（671B）官方权重** 完成端到端精度校验（严格满足工业界 `|Δ log-loss| < 1e-2`、`KL ≈ 0`）与 Nsight Systems (`nsys`) 微秒级性能剖析。
+除原有 RTX 4090 D 真实 `DeepSeek-V3.2`（671B）底层引擎优化外，现已内置完整的 **MaaS 多租户服务层**（`kv_cache.py` / `scheduler.py` / `prefix_cache.py` / `router.py` / `serving.py`），并在 **RTX 5090（32 GB）** 上基于 **3 Dense + 1 MoE（`deepseek_v32_serving`, 峰值显存 16.8 GB）** 完成全量并发、峰谷潮汐与多副本故障容错实测。
 
 ---
 
-## 核心亮点（RTX 4090 D 实测）
+## MaaS 多租户高并发服务层亮点（RTX 5090 实测）
+
+| 模块 / 能力 | 对标论文 / 工业机制 | RTX 5090（3D+1M）实测收益 | 复现脚本 |
+| :--- | :--- | :--- | :--- |
+| **租户隔离 $O(1)$ LRU Prefix Cache** | vLLM APC / Claude Code & Codex 租户隔离前缀缓存 | `L=4096, 85% 前缀` 稳态多轮 TTFT **5.57×**（`172.8 → 31.0 ms`）；紧池并发准入 **1.43×** | `benchmarks/bench_prefix_multitenant.py` |
+| **多租户 VTC 公平 + 峰谷潮汐调度** | VTC (OSDI '24) / Sarathi-Serve / DeepSeek 错峰 Backfill / Mooncake 早拒 | 轻租户 TTFT P99 **17.96×**（`1310.5 → 73.0 ms`）；在线 TPOT P99 **3.63×**；Decode 吞吐 **2.58×** | `benchmarks/bench_tidal_multitenant.py` |
+| **分级前缀缓存（L1 HBM + L2 CPU）** | Mooncake / LMCache / SGLang HiCache + Scan-Resistant SLRU & TTL Pinning | 6 租户高压 + Batch 扫描下稳态前缀 100% 命中，稳态 TTFT **3.75×**（`113.2 → 30.2 ms`） | `benchmarks/bench_prefix_hierarchy.py` |
+| **多副本 Prefix-Aware 路由与容错** | SGLang Router / Preble / vLLM-Omni 优雅降级 | 4 副本全局前缀命中率 **10.5% → 63.3%**，稳态 TTFT **3.62×**；单副本宕机 **0 失败**自动摘除 | `benchmarks/bench_router_multireplica.py` |
+| **异步流式 + 负载感知投机 Harness** | vLLM AsyncEngine / EAGLE-Harness 峰谷动态开关 + Prometheus `/metrics` | 低谷（`B=1`）自动开 MTP 提速 **2.73×**；高峰（`B=8`+断连）切连续批处理吞吐 **2.96×**（**0 KV 泄漏**） | `benchmarks/bench_async_harness.py` |
+
+---
+
+## 底层引擎核心亮点（RTX 4090 D 实测）
 
 - **极致显存压缩**：三流分页潜缓存（`kv_latent` + `k_rope` + `index_k`）在 DeepSeek-V3.2（128 heads）上将主 KV 从 `81,920 B` 压至 **`1,152 B/token/layer`（-98.6%，71.1×）**；在 `B=8, L=16K` 时，PyTorch 原生展开 KV（>36 GB）在 48 GB 4090 D 上直接 OOM，而 `nano-dsa` 仅占 **0.45 GB** 稳跑 **11,237 tok/s/层**。
 - **手写 Triton 算子全面超越 PyTorch 2.8 原生与 `torch.compile`**：
