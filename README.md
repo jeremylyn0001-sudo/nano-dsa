@@ -15,6 +15,7 @@
 | **分级前缀缓存（L1 HBM + L2 CPU）** | Mooncake / LMCache / SGLang HiCache + Scan-Resistant SLRU & TTL Pinning | 6 租户高压 + Batch 扫描下稳态前缀 100% 命中，稳态 TTFT **3.75×**（`113.2 → 30.2 ms`） | `benchmarks/bench_prefix_hierarchy.py` |
 | **多副本 Prefix-Aware 路由与容错** | SGLang Router / Preble / vLLM-Omni 优雅降级 | 4 副本全局前缀命中率 **10.5% → 63.3%**，稳态 TTFT **3.62×**；单副本宕机 **0 失败**自动摘除 | `benchmarks/bench_router_multireplica.py` |
 | **异步流式 + 负载感知投机 Harness** | vLLM AsyncEngine / EAGLE-Harness 峰谷动态开关 + Prometheus `/metrics` | 低谷（`B=1`）自动开 MTP 提速 **2.73×**；高峰（`B=8`+断连）切连续批处理吞吐 **2.96×**（**0 KV 泄漏**） | `benchmarks/bench_async_harness.py` |
+| **全链路 4 阶段压测与并发问题复盘** | 4 副本 + 峰谷潮汐 + 断连 + 高峰宕机故障注入 | 交互可用性 **94.4% → 100.0%**，前缀命中 **5.1×**，**0 KV 泄漏**；复盘并修复 3 个真实并发 Bug | [MAAS_STRESS_REPORT.md](benchmarks/MAAS_STRESS_REPORT.md) |
 
 ---
 
